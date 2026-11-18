@@ -1,0 +1,62 @@
+#pragma once
+
+#include "order.hpp"
+
+#include <cstddef>
+#include <list>
+#include <map>
+#include <optional>
+#include <ostream>
+#include <unordered_map>
+#include <vector>
+
+namespace equili
+{
+	class OrderBook
+	{
+	public:
+		bool Add(const Order&);
+		bool Cancel(OrderId);
+
+		std::optional<Price> BestBid() const;
+		std::optional<Price> BestAsk() const;
+		Quantity LevelQuantity(Side, Price) const;
+		std::size_t LevelOrderCount(Side, Price) const;
+		std::vector<OrderId> LevelOrderIds(Side, Price) const;
+		void Print(std::ostream&) const;
+
+	private:
+		struct Level
+		{
+			std::list<Order> orders{};
+			Quantity total{};
+		};
+
+		struct BestFirst
+		{
+			Side side{};
+
+			bool operator()(const Price left, const Price right) const
+			{
+				return side == Side::Buy ? left > right : left < right;
+			}
+		};
+
+		using Levels = std::map<Price, Level, BestFirst>;
+
+		struct Locator
+		{
+			Side side{};
+			Price price{};
+			std::list<Order>::iterator position{};
+		};
+
+		Levels& SideLevels(Side);
+		const Levels& SideLevels(Side) const;
+		const Level* FindLevel(Side, Price) const;
+
+		Levels bids{BestFirst{Side::Buy}};
+		Levels asks{BestFirst{Side::Sell}};
+		std::unordered_map<OrderId, Locator> index{};
+	};
+}
