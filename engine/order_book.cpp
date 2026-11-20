@@ -71,6 +71,30 @@ namespace equili
 		for (const auto& [price, level] : bids) out << "  BID " << price << " x " << level.total << " (" << level.orders.size() << ")\n";
 	}
 
+	const Order* OrderBook::BestOrder(const Side side) const
+	{
+		const Levels& levels{SideLevels(side)};
+		if (levels.empty()) return nullptr;
+		return &levels.begin()->second.orders.front();
+	}
+
+	void OrderBook::FillBest(const Side side, const Quantity quantity)
+	{
+		Levels& levels{SideLevels(side)};
+		if (levels.empty()) return;
+		const auto levelIt{levels.begin()};
+		Level& level{levelIt->second};
+		Order& order{level.orders.front()};
+		order.remaining -= quantity;
+		level.total -= quantity;
+		if (order.remaining == 0)
+		{
+			index.erase(order.id);
+			level.orders.pop_front();
+		}
+		if (level.orders.empty()) levels.erase(levelIt);
+	}
+
 	OrderBook::Levels& OrderBook::SideLevels(const Side side)
 	{
 		return side == Side::Buy ? bids : asks;

@@ -12,6 +12,7 @@ namespace equili
 	using AssetId = std::uint16_t;
 	using MarketId = std::uint16_t;
 	using OrderId = std::uint64_t;
+	using TradeId = std::uint64_t;
 	using Time = std::int64_t;
 	using Address = std::array<std::uint8_t, 20>;
 	using Hash = std::array<std::uint8_t, 32>;

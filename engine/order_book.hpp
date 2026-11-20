@@ -24,6 +24,8 @@ namespace equili
 		std::size_t LevelOrderCount(Side, Price) const;
 		std::vector<OrderId> LevelOrderIds(Side, Price) const;
 		void Print(std::ostream&) const;
+		const Order* BestOrder(Side) const;
+		void FillBest(Side, Quantity);
 
 	private:
 		struct Level
