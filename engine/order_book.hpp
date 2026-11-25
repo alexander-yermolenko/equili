@@ -3,6 +3,7 @@
 #include "order.hpp"
 
 #include <cstddef>
+#include <functional>
 #include <list>
 #include <map>
 #include <optional>
@@ -26,6 +27,7 @@ namespace equili
 		void Print(std::ostream&) const;
 		const Order* BestOrder(Side) const;
 		void FillBest(Side, Quantity);
+		void ForEachOrder(Side, const std::function<bool(const Order&)>&) const;
 
 	private:
 		struct Level

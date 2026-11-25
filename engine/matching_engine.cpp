@@ -1,4 +1,5 @@
 #include "matching_engine.hpp"
+#include "types.hpp"
 
 #include <algorithm>
 
@@ -24,26 +25,59 @@ namespace equili
 	SubmitResult MatchingEngine::Submit(const NewOrder& request)
 	{
 		SubmitResult result{};
-		if (request.price < market.minPrice || request.price > market.maxPrice) return result;
-		if (request.quantity < market.minQuantity || request.quantity > market.maxQuantity) return result;
-
 		Order taker
 		{
-			.id = nextOrderId++,
 			.account = request.account,
 			.side = request.side,
 			.price = request.price,
 			.quantity = request.quantity,
 			.remaining = request.quantity
 		};
-		result.accepted = true;
+		const Side makerSide{Opposite(taker.side)};
+
+		if (taker.price < market.minPrice || taker.price > market.maxPrice)
+		{
+			result.rejectReason = RejectReason::InvalidPrice;
+			return result;
+		}
+
+		if (taker.quantity < market.minQuantity || taker.quantity > market.maxQuantity)
+		{
+			result.rejectReason = RejectReason::InvalidQuantity;
+			return result;
+		}
+
+		if (request.timeInForce == TimeInForce::PostOnly)
+		{
+			const Order* best{book.BestOrder(makerSide)};
+			if (best != nullptr && Crosses(taker, best->price))
+			{
+				result.rejectReason = RejectReason::PostOnlyWouldTake;
+				return result;
+			}
+		}
+
+		if (request.timeInForce == TimeInForce::Fok && FillableQuantity(taker) < taker.quantity)
+		{
+			result.rejectReason = RejectReason::FokNotFillable;
+			return result;
+		}
+
+		taker.id = nextOrderId++;
 		result.orderId = taker.id;
 
-		const Side makerSide{Opposite(taker.side)};
+		bool selfTrade{};
 		while (taker.remaining > 0)
 		{
 			const Order* maker{book.BestOrder(makerSide)};
 			if (maker == nullptr || !Crosses(taker, maker->price)) break;
+
+			if (maker->account == taker.account)
+			{
+				selfTrade = true;
+				break;
+			}
+
 			const Quantity quantity{std::min(taker.remaining, maker->remaining)};
 			const Trade trade
 			{
@@ -61,11 +95,15 @@ namespace equili
 			book.FillBest(makerSide, quantity);
 		}
 
-		if (taker.remaining > 0)
+		if (taker.remaining == 0) result.doneReason = DoneReason::Filled;
+		else if (selfTrade) result.doneReason = DoneReason::SelfTradePrevented;
+		else if (request.timeInForce == TimeInForce::Gtc || request.timeInForce == TimeInForce::PostOnly)
 		{
 			book.Add(taker);
 			result.rested = taker.remaining;
 		}
+		else result.doneReason = DoneReason::IocRemainderCancelled;
+
 		return result;
 	}
 
@@ -77,5 +115,18 @@ namespace equili
 	const OrderBook& MatchingEngine::Book() const
 	{
 		return book;
+	}
+
+	Quantity MatchingEngine::FillableQuantity(const Order& taker) const
+	{
+		Quantity fillable{};
+		book.ForEachOrder(Opposite(taker.side), [&](const Order& maker)
+		{
+			if (!Crosses(taker, maker.price) || maker.account == taker.account) return false;
+			fillable += maker.remaining;
+			return fillable < taker.quantity;
+		});
+
+		return fillable;
 	}
 }

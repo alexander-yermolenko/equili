@@ -31,6 +31,21 @@ namespace equili
 		PostOnly
 	};
 
+	enum class RejectReason : std::uint8_t
+	{
+		InvalidPrice,
+		InvalidQuantity,
+		PostOnlyWouldTake,
+		FokNotFillable
+	};
+
+	enum class DoneReason : std::uint8_t
+	{
+		Filled,
+		IocRemainderCancelled,
+		SelfTradePrevented
+	};
+
 	struct MarketConfig
 	{
 		MarketId id{};

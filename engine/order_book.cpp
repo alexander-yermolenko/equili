@@ -95,6 +95,17 @@ namespace equili
 		if (level.orders.empty()) levels.erase(levelIt);
 	}
 
+	void OrderBook::ForEachOrder(const Side side, const std::function<bool(const Order&)>& visit) const
+	{
+		for (const auto& [price, level] : SideLevels(side))
+		{
+			for (const Order& order : level.orders)
+			{
+				if (!visit(order)) return;
+			}
+		}
+	}
+
 	OrderBook::Levels& OrderBook::SideLevels(const Side side)
 	{
 		return side == Side::Buy ? bids : asks;
