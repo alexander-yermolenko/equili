@@ -1,0 +1,70 @@
+#include "ledger.hpp"
+
+#include <cstdlib>
+#include <iostream>
+
+namespace equili
+{
+	namespace
+	{
+		[[noreturn]] void Fatal(const char* message)
+		{
+			std::cerr << "FATAL: " << message << '\n';
+			std::abort();
+		}
+	}
+
+	void Ledger::Credit(const Address& account, const AssetId asset, const Amount amount)
+	{
+		accounts[account][asset].available += amount;
+	}
+
+	bool Ledger::Lock(const Address& account, const AssetId asset, const Amount amount)
+	{
+		Balance& balance{accounts[account][asset]};
+		if (balance.available < amount) return false;
+		balance.available -= amount;
+		balance.locked += amount;
+		return true;
+	}
+
+	void Ledger::Unlock(const Address& account, const AssetId asset, const Amount amount)
+	{
+		Balance& balance{accounts[account][asset]};
+		if (balance.locked < amount) Fatal("unlocking more than is locked");
+		balance.locked -= amount;
+		balance.available += amount;
+	}
+
+	void Ledger::SpendLocked(const Address& account, const AssetId asset, const Amount amount)
+	{
+		Balance& balance{accounts[account][asset]};
+		if (balance.locked < amount) Fatal("spending more than is locked");
+		balance.locked -= amount;
+	}
+
+	bool Ledger::HasAccount(const Address & account) const
+	{
+		return accounts.contains(account);
+	}
+
+	Balance Ledger::Get(const Address& account, const AssetId asset) const
+	{
+		const auto found{accounts.find(account)};
+		if (found == accounts.end()) return {};
+		const auto balance{found->second.find(asset)};
+		if (balance == found->second.end()) return {};
+		return balance->second;
+	}
+
+	Amount Ledger::Total(const AssetId asset) const
+	{
+		Amount total{};
+		for (const auto& [account, balances] : accounts)
+		{
+			const auto found{balances.find(asset)};
+			if (found != balances.end()) total += found->second.available + found->second.locked;
+		}
+		return total;
+	}
+}

@@ -25,9 +25,13 @@ constexpr equili::MarketConfig ethUsdc
 void TestLimitOrders();
 void TestTimeInForce();
 void TestSelfTradePrevention();
+void TestBalances();
 void Expect(bool, const char*);
+void FundAccounts(equili::MatchingEngine&);
 equili::SubmitResult SubmitOrder(equili::MatchingEngine&, std::uint8_t, equili::Side, equili::Price, equili::Quantity, equili::TimeInForce = equili::TimeInForce::Gtc);
 void PrintTrades(const std::vector<equili::Trade>&);
+void PrintBalance(const equili::MatchingEngine&, const char*, std::uint8_t, equili::AssetId);
+bool LocksMatchOrders(const equili::MatchingEngine&, std::uint8_t);
 equili::Address TestAccount(std::uint8_t);
 
 int main()
@@ -35,13 +39,15 @@ int main()
 	TestLimitOrders();
 	TestTimeInForce();
 	TestSelfTradePrevention();
+	TestBalances();
 	std::cout << "\nAll checks passed\n";
 	return 0;
 }
 
 void TestLimitOrders()
 {
-	equili::MatchingEngine engine{ethUsdc};
+	equili::MatchingEngine engine{ethUsdc, TestAccount(99)}; // account 99 collects the fees
+	FundAccounts(engine);
 
 	std::cout << "Worked example (spec 16):\n";
 	const equili::SubmitResult b1{SubmitOrder(engine, 2, equili::Side::Sell, 315'025, 20'000)}; // B sells 2.0 ETH at 3150.25
@@ -57,7 +63,7 @@ void TestLimitOrders()
 	Expect(a1.trades[0].takerSide == equili::Side::Buy && a1.trades[0].takerAccount == TestAccount(1), "the taker is A, buying");
 	Expect(a1.rested == 5'000 && engine.Book().BestBid() == 315'100, "A's remaining 0.5 ETH rests at 3151.00");
 	Expect(!engine.Book().BestAsk().has_value(), "no asks are left");
-	Expect(!engine.Cancel(1), "B's filled order is gone, so it can't be cancelled");
+	Expect(!engine.Cancel(TestAccount(2), 1), "B's filled order is gone, so it can't be cancelled");
 
 	std::cout << "\nBuying through two levels:\n";
 	SubmitOrder(engine, 3, equili::Side::Sell, 315'200, 10'000); // order 3
@@ -86,12 +92,13 @@ void TestLimitOrders()
 	Expect(!SubmitOrder(engine, 8, equili::Side::Buy, 0, 1'000).Accepted(), "price 0 is rejected");
 	Expect(!SubmitOrder(engine, 8, equili::Side::Buy, 314'000, 0).Accepted(), "quantity 0 is rejected");
 	Expect(SubmitOrder(engine, 8, equili::Side::Buy, 314'000, 1'000).orderId == 8, "rejected orders don't use up ids");
-	Expect(engine.Cancel(8) && !engine.Book().BestBid().has_value(), "cancel works through the engine");
+	Expect(engine.Cancel(TestAccount(8), 8) && !engine.Book().BestBid().has_value(), "cancel works through the engine");
 }
 
 void TestTimeInForce()
 {
-	equili::MatchingEngine engine{ethUsdc};
+	equili::MatchingEngine engine{ethUsdc, TestAccount(99)}; // account 99 collects the fees
+	FundAccounts(engine);
 	std::cout << "\nIOC, FOK and post-only:\n";
 	SubmitOrder(engine, 2, equili::Side::Sell, 315'000, 10'000); // order 1
 	SubmitOrder(engine, 3, equili::Side::Sell, 315'100, 10'000); // order 2
@@ -102,7 +109,7 @@ void TestTimeInForce()
 	Expect(ioc.doneReason == equili::DoneReason::IocRemainderCancelled && ioc.rested == 0, "IOC cancels the other 0.5 ETH instead of resting it");
 	Expect(!engine.Book().BestBid().has_value(), "no bid was left behind");
 
-	const equili::SubmitResult market{SubmitOrder(engine, 4, equili::Side::Buy, ethUsdc.maxPrice, 3'000, equili::TimeInForce::Ioc)};
+	const equili::SubmitResult market{SubmitOrder(engine, 4, equili::Side::Buy, 320'000, 3'000, equili::TimeInForce::Ioc)};
 	PrintTrades(market.trades);
 	Expect(market.trades.size() == 1 && market.trades[0].price == 315'100, "a market order is an IOC with the worst acceptable price, and still trades at the maker's price");
 	Expect(market.doneReason == equili::DoneReason::Filled, "the market order is filled");
@@ -126,7 +133,8 @@ void TestTimeInForce()
 
 void TestSelfTradePrevention()
 {
-	equili::MatchingEngine engine{ethUsdc};
+	equili::MatchingEngine engine{ethUsdc, TestAccount(99)}; // account 99 collects the fees
+	FundAccounts(engine);
 	std::cout << "\nSelf-trade prevention:\n";
 	SubmitOrder(engine, 2, equili::Side::Sell, 315'000, 4'000); // order 1
 	SubmitOrder(engine, 1, equili::Side::Sell, 315'000, 5'000); // order 2: A's own ask, behind order 1
@@ -144,6 +152,64 @@ void TestSelfTradePrevention()
 	Expect(fok.rejectReason == equili::RejectReason::FokNotFillable, "FOK can't skip A's own ask, so it's rejected");
 }
 
+void TestBalances()
+{
+	equili::MatchingEngine engine{ethUsdc, TestAccount(99)}; // account 99 collects the fees
+	const equili::AssetId eth{ethUsdc.baseAsset};
+	const equili::AssetId usdc{ethUsdc.quoteAsset};
+	std::cout << "\nBalances (spec 16):\n";
+
+	engine.Deposit(TestAccount(1), usdc, 10'000 * equili::Pow10(6)); // A: 10,000 USDC
+	engine.Deposit(TestAccount(2), eth, 5 * equili::Pow10(18));      // B: 5 ETH
+	SubmitOrder(engine, 2, equili::Side::Sell, 315'025, 20'000);     // B sells 2.0 ETH at 3150.25
+	Expect(engine.Balances().Get(TestAccount(2), eth).locked == 2 * equili::Pow10(18), "B's sell locks 2.0 ETH");
+
+	const equili::SubmitResult a1{SubmitOrder(engine, 1, equili::Side::Buy, 315'100, 25'000)}; // A buys 2.5 ETH at 3151.00
+	const equili::Trade& trade{a1.trades[0]};
+	Expect(trade.quoteAmount == 6'300'500'000 && trade.takerFee == 6'300'500 && trade.makerFee == 0, "6300.50 USDC changes hands, the taker pays 6.3005 USDC in fees");
+
+	PrintBalance(engine, "A", 1, usdc);
+	PrintBalance(engine, "A", 1, eth);
+	PrintBalance(engine, "B", 2, usdc);
+	PrintBalance(engine, "B", 2, eth);
+	PrintBalance(engine, "FEE", 99, usdc);
+	const equili::Balance aUsdc{engine.Balances().Get(TestAccount(1), usdc)};
+	Expect(aUsdc.available == 2'116'124'000 && aUsdc.locked == 1'577'075'500, "A: 2116.124 USDC available, 1577.0755 locked for the 0.5 ETH bid");
+	Expect(engine.Balances().Get(TestAccount(1), eth).available == 2 * equili::Pow10(18), "A has 2.0 ETH");
+	Expect(engine.Balances().Get(TestAccount(2), usdc).available == 6'300'500'000, "B has 6300.5 USDC");
+	Expect(engine.Balances().Get(TestAccount(2), eth).available == 3 * equili::Pow10(18) && engine.Balances().Get(TestAccount(2), eth).locked == 0, "B has 3.0 ETH, nothing locked");
+	Expect(engine.Balances().Get(TestAccount(99), usdc).available == 6'300'500, "the fee account has 6.3005 USDC");
+	Expect(engine.Balances().Total(usdc) == 10'000 * equili::Pow10(6) && engine.Balances().Total(eth) == 5 * equili::Pow10(18), "no money appeared or disappeared (spec 10.5)");
+	Expect(LocksMatchOrders(engine, 1) && LocksMatchOrders(engine, 2), "locked balances match the resting orders (spec 10.2)");
+
+	Expect(!engine.Cancel(TestAccount(2), a1.orderId), "B can't cancel A's order");
+	Expect(engine.Cancel(TestAccount(1), a1.orderId), "A cancels the 0.5 ETH bid");
+	Expect(engine.Balances().Get(TestAccount(1), usdc).available == 3'693'199'500 && engine.Balances().Get(TestAccount(1), usdc).locked == 0, "the cancel returns all 1577.0755 USDC");
+
+	const equili::SubmitResult tooBig{SubmitOrder(engine, 1, equili::Side::Buy, 315'100, 20'000)};
+	Expect(tooBig.rejectReason == equili::RejectReason::InsufficientBalance, "A can't buy 2.0 ETH more: it would lock 6308.302 USDC");
+	Expect(SubmitOrder(engine, 7, equili::Side::Buy, 315'100, 1'000).rejectReason == equili::RejectReason::UnknownAccount, "account 7 never deposited");
+	Expect(engine.Submit(equili::NewOrder{.account = TestAccount(1), .side = equili::Side::Buy, .price = 315'100, .quantity = 1'000, .maxFeeBps = 5}).rejectReason == equili::RejectReason::FeeLimitTooLow, "a fee cap below the taker fee is rejected");
+	Expect(engine.Submit(equili::NewOrder{.account = TestAccount(1), .side = equili::Side::Buy, .price = 315'100, .quantity = 1'000, .maxFeeBps = 1'001}).rejectReason == equili::RejectReason::FeeLimitTooHigh, "a fee cap above 10% is rejected");
+
+	const equili::SubmitResult ioc{SubmitOrder(engine, 1, equili::Side::Buy, 315'100, 1'000, equili::TimeInForce::Ioc)};
+	Expect(ioc.doneReason == equili::DoneReason::IocRemainderCancelled && engine.Balances().Get(TestAccount(1), usdc).available == 3'693'199'500, "an IOC with nothing to buy gives its whole lock back");
+
+	std::cout << "\nA resting buy gets its unused fee back:\n";
+	engine.Deposit(TestAccount(3), usdc, 10'000 * equili::Pow10(6)); // C: 10,000 USDC
+	engine.Deposit(TestAccount(4), eth, equili::Pow10(18));          // D: 1 ETH
+	SubmitOrder(engine, 3, equili::Side::Buy, 315'000, 10'000);      // C bids for 1.0 ETH at 3150.00 and locks 3153.15 USDC
+	SubmitOrder(engine, 4, equili::Side::Sell, 315'000, 4'000);      // D sells 0.4 ETH into it
+	PrintBalance(engine, "C", 3, usdc);
+	PrintBalance(engine, "D", 4, usdc);
+	const equili::Balance cUsdc{engine.Balances().Get(TestAccount(3), usdc)};
+	Expect(cUsdc.locked == 1'891'890'000, "C keeps exactly the lock for its 0.6 ETH");
+	Expect(cUsdc.available == 6'848'110'000, "the 1.26 USDC fee C reserved for the filled 0.4 ETH comes back: maker fee is 0");
+	Expect(engine.Balances().Get(TestAccount(4), usdc).available == 1'258'740'000, "D gets 1260 USDC minus its 1.26 USDC taker fee");
+	Expect(LocksMatchOrders(engine, 3) && LocksMatchOrders(engine, 4), "locked balances still match the resting orders");
+	Expect(engine.Balances().Total(usdc) == 20'000 * equili::Pow10(6) && engine.Balances().Total(eth) == 6 * equili::Pow10(18), "still no money from nowhere");
+}
+
 void Expect(const bool condition, const char* description)
 {
 	if (!condition)
@@ -153,9 +219,18 @@ void Expect(const bool condition, const char* description)
 	}
 }
 
+void FundAccounts(equili::MatchingEngine& engine)
+{
+	for (std::uint8_t account{1}; account <= 8; ++account)
+	{
+		engine.Deposit(TestAccount(account), ethUsdc.baseAsset, equili::Pow10(21));  // 1,000 ETH
+		engine.Deposit(TestAccount(account), ethUsdc.quoteAsset, equili::Pow10(12)); // 1,000,000 USDC
+	}
+}
+
 equili::SubmitResult SubmitOrder(equili::MatchingEngine& engine, const std::uint8_t account, const equili::Side side, const equili::Price price, const equili::Quantity quantity, const equili::TimeInForce timeInForce)
 {
-	return engine.Submit(equili::NewOrder{.account = TestAccount(account), .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity});
+	return engine.Submit(equili::NewOrder{.account = TestAccount(account), .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity, .maxFeeBps = ethUsdc.takerFeeBps});
 }
 
 void PrintTrades(const std::vector<equili::Trade>& trades)
@@ -164,6 +239,29 @@ void PrintTrades(const std::vector<equili::Trade>& trades)
 	{
 		std::cout << "  TRADE " << trade.id << ": " << trade.quantity << " at " << trade.price << " (maker " << trade.makerOrderId << ", taker " << trade.takerOrderId << ")\n";
 	}
+}
+
+void PrintBalance(const equili::MatchingEngine& engine, const char* name, const std::uint8_t account, const equili::AssetId asset)
+{
+	const equili::Balance balance{engine.Balances().Get(TestAccount(account), asset)};
+	std::cout << "  " << name << (asset == ethUsdc.baseAsset ? " ETH" : " USDC") << ": available " << equili::ToString(balance.available) << ", locked " << equili::ToString(balance.locked) << '\n';
+}
+
+bool LocksMatchOrders(const equili::MatchingEngine& engine, const std::uint8_t account)
+{
+	equili::Amount usdcInOrders{};
+	equili::Amount ethInOrders{};
+	engine.Book().ForEachOrder(equili::Side::Buy, [&](const equili::Order& order)
+	{
+		if (order.account == TestAccount(account)) usdcInOrders += equili::BuyLock(ethUsdc, order.price, order.remaining, order.maxFeeBps);
+		return true;
+	});
+	engine.Book().ForEachOrder(equili::Side::Sell, [&](const equili::Order& order)
+	{
+		if (order.account == TestAccount(account)) ethInOrders += equili::BaseAmount(ethUsdc, order.remaining);
+		return true;
+	});
+	return engine.Balances().Get(TestAccount(account), ethUsdc.quoteAsset).locked == usdcInOrders && engine.Balances().Get(TestAccount(account), ethUsdc.baseAsset).locked == ethInOrders;
 }
 
 equili::Address TestAccount(const std::uint8_t number)

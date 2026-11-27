@@ -18,6 +18,7 @@ namespace equili
 	public:
 		bool Add(const Order&);
 		bool Cancel(OrderId);
+		const Order* Find(OrderId) const;
 
 		std::optional<Price> BestBid() const;
 		std::optional<Price> BestAsk() const;

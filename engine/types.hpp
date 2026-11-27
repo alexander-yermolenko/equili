@@ -33,8 +33,12 @@ namespace equili
 
 	enum class RejectReason : std::uint8_t
 	{
+		UnknownAccount,
 		InvalidPrice,
 		InvalidQuantity,
+		FeeLimitTooLow,
+		FeeLimitTooHigh,
+		InsufficientBalance,
 		PostOnlyWouldTake,
 		FokNotFillable
 	};

@@ -9,10 +9,13 @@ namespace equili
 		TradeId id{};
 		Price price{};
 		Quantity quantity{};
+		Amount quoteAmount{};
 		Side takerSide{};
 		OrderId makerOrderId{};
 		OrderId takerOrderId{};
 		Address makerAccount{};
 		Address takerAccount{};
+		Amount makerFee{};
+		Amount takerFee{};
 	};
 }

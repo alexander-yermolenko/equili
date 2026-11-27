@@ -29,6 +29,13 @@ namespace equili
 		return true;
 	}
 
+	const Order* OrderBook::Find(const OrderId id) const
+	{
+		const auto found{index.find(id)};
+		if (found == index.end()) return nullptr;
+		return &*found->second.position;
+	}
+
 	std::optional<Price> OrderBook::BestBid() const
 	{
 		if (bids.empty()) return std::nullopt;

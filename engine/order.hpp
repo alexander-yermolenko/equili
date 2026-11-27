@@ -12,5 +12,6 @@ namespace equili
 		Price price{};
 		Quantity quantity{};
 		Quantity remaining{};
+		Bps maxFeeBps{};
 	};
 }
