@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
+#include <variant>
 #include <vector>
 
 constexpr equili::MarketConfig ethUsdc
@@ -26,12 +27,14 @@ void TestLimitOrders();
 void TestTimeInForce();
 void TestSelfTradePrevention();
 void TestBalances();
+void TestEvents();
 void Expect(bool, const char*);
 void FundAccounts(equili::MatchingEngine&);
 equili::SubmitResult SubmitOrder(equili::MatchingEngine&, std::uint8_t, equili::Side, equili::Price, equili::Quantity, equili::TimeInForce = equili::TimeInForce::Gtc);
 void PrintTrades(const std::vector<equili::Trade>&);
 void PrintBalance(const equili::MatchingEngine&, const char*, std::uint8_t, equili::AssetId);
 bool LocksMatchOrders(const equili::MatchingEngine&, std::uint8_t);
+void PrintEvents(const std::vector<equili::Event>&);
 equili::Address TestAccount(std::uint8_t);
 
 int main()
@@ -40,6 +43,7 @@ int main()
 	TestTimeInForce();
 	TestSelfTradePrevention();
 	TestBalances();
+	TestEvents();
 	std::cout << "\nAll checks passed\n";
 	return 0;
 }
@@ -210,6 +214,49 @@ void TestBalances()
 	Expect(engine.Balances().Total(usdc) == 20'000 * equili::Pow10(6) && engine.Balances().Total(eth) == 6 * equili::Pow10(18), "still no money from nowhere");
 }
 
+void TestEvents()
+{
+	equili::MatchingEngine engine{ethUsdc, TestAccount(99)}; // account 99 collects the fees
+	std::cout << "\nEvents (spec 16):\n";
+	engine.Deposit(TestAccount(1), ethUsdc.quoteAsset, 10'000 * equili::Pow10(6)); // A: 10,000 USDC
+	engine.Deposit(TestAccount(2), ethUsdc.baseAsset, 5 * equili::Pow10(18));      // B: 5 ETH
+	const std::vector<equili::Event> deposits{engine.TakeEvents()};
+	PrintEvents(deposits);
+	Expect(deposits.size() == 2 && std::holds_alternative<equili::DepositCredited>(deposits[0]), "each deposit reports DepositCredited");
+
+	SubmitOrder(engine, 2, equili::Side::Sell, 315'025, 20'000); // B sells 2.0 ETH at 3150.25
+	const std::vector<equili::Event> sell{engine.TakeEvents()};
+	PrintEvents(sell);
+	Expect(sell.size() == 2 && std::holds_alternative<equili::OrderAccepted>(sell[0]) && std::holds_alternative<equili::OrderRested>(sell[1]), "B's sell: accepted, then rested");
+
+	SubmitOrder(engine, 1, equili::Side::Buy, 315'100, 25'000); // A buys 2.5 ETH at 3151.00
+	const std::vector<equili::Event> buy{engine.TakeEvents()};
+	PrintEvents(buy);
+	Expect(buy.size() == 4, "A's buy: four events");
+	const auto* trade{std::get_if<equili::Trade>(&buy[1])};
+	Expect(trade != nullptr && trade->quantity == 20'000 && trade->price == 315'025 && trade->takerFee == 6'300'500, "then the trade");
+	const auto* makerDone{std::get_if<equili::OrderDone>(&buy[2])};
+	Expect(makerDone != nullptr && makerDone->orderId == 1 && makerDone->reason == equili::DoneReason::Filled && makerDone->filled == 20'000, "then B's order is done: filled");
+	const auto* rested{std::get_if<equili::OrderRested>(&buy[3])};
+	Expect(rested != nullptr && rested->orderId == 2 && rested->remaining == 5'000, "then A's 0.5 ETH rests");
+
+	engine.Cancel(TestAccount(2), 2); // B tries to cancel A's order
+	engine.Cancel(TestAccount(1), 2); // A cancels it
+	const std::vector<equili::Event> cancels{engine.TakeEvents()};
+	PrintEvents(cancels);
+	const auto* rejected{std::get_if<equili::CancelRejected>(&cancels[0])};
+	Expect(cancels.size() == 2 && rejected != nullptr && rejected->reason == equili::RejectReason::UnknownOrder, "B's cancel is rejected");
+	const auto* cancelled{std::get_if<equili::OrderDone>(&cancels[1])};
+	Expect(cancelled != nullptr && cancelled->reason == equili::DoneReason::Cancelled && cancelled->filled == 20'000 && cancelled->remaining == 5'000, "A's cancel: done, 2.0 ETH filled, 0.5 ETH cancelled");
+
+	SubmitOrder(engine, 1, equili::Side::Buy, 315'100, 30'000); // 3.0 ETH: more than A can pay for
+	const std::vector<equili::Event> tooBig{engine.TakeEvents()};
+	PrintEvents(tooBig);
+	const auto* orderRejected{std::get_if<equili::OrderRejected>(&tooBig[0])};
+	Expect(tooBig.size() == 1 && orderRejected != nullptr && orderRejected->reason == equili::RejectReason::InsufficientBalance, "a rejected order reports only OrderRejected");
+	Expect(engine.TakeEvents().empty(), "taking the events empties the list");
+}
+
 void Expect(const bool condition, const char* description)
 {
 	if (!condition)
@@ -262,6 +309,52 @@ bool LocksMatchOrders(const equili::MatchingEngine& engine, const std::uint8_t a
 		return true;
 	});
 	return engine.Balances().Get(TestAccount(account), ethUsdc.quoteAsset).locked == usdcInOrders && engine.Balances().Get(TestAccount(account), ethUsdc.baseAsset).locked == ethInOrders;
+}
+
+struct EventPrinter
+{
+	void operator()(const equili::DepositCredited& event) const
+	{
+		std::cout << "  deposit: account " << static_cast<int>(event.account.back()) << ", asset " << event.asset << ", amount " << equili::ToString(event.amount) << '\n';
+	}
+
+	void operator()(const equili::OrderAccepted& event) const
+	{
+		std::cout << "  accepted: order " << event.orderId << ", account " << static_cast<int>(event.account.back()) << ", " << (event.side == equili::Side::Buy ? "buy " : "sell ") << event.quantity << " at " << event.price << '\n';
+	}
+
+	void operator()(const equili::OrderRejected& event) const
+	{
+		std::cout << "  rejected: account " << static_cast<int>(event.account.back()) << ", " << equili::Name(event.reason) << '\n';
+	}
+
+	void operator()(const equili::Trade& event) const
+	{
+		std::cout << "  trade " << event.id << ": " << event.quantity << " at " << event.price << ", maker order " << event.makerOrderId << ", taker order " << event.takerOrderId << ", taker fee " << equili::ToString(event.takerFee) << '\n';
+	}
+
+	void operator()(const equili::OrderRested& event) const
+	{
+		std::cout << "  rested: order " << event.orderId << ", " << event.remaining << " at " << event.price << '\n';
+	}
+
+	void operator()(const equili::OrderDone& event) const
+	{
+		std::cout << "  done: order " << event.orderId << ", " << equili::Name(event.reason) << ", filled " << event.filled << ", remaining " << event.remaining << '\n';
+	}
+
+	void operator()(const equili::CancelRejected& event) const
+	{
+		std::cout << "  cancel rejected: order " << event.orderId << ", " << equili::Name(event.reason) << '\n';
+	}
+};
+
+void PrintEvents(const std::vector<equili::Event>& events)
+{
+	for (const equili::Event& event : events)
+	{
+		std::visit(EventPrinter{}, event);
+	}
 }
 
 equili::Address TestAccount(const std::uint8_t number)

@@ -1,0 +1,30 @@
+scenario "Post-only and FOK never partially execute"
+fixture standard
+
+deposit S ETH 10
+expect  deposit S ETH 10
+deposit B USDC 100000
+expect  deposit B USDC 100000
+
+order   S sell 3000.00 1.0 gtc as=s1
+expect  accepted s1
+expect  rested s1 3000.00 1.0
+
+order   B buy 3000.00 1.0 post-only as=p1     # would take s1
+expect  rejected p1 PostOnlyWouldTake
+
+order   B buy 2999.99 1.0 post-only as=p2
+expect  accepted p2
+expect  rested p2 2999.99 1.0
+
+order   B buy 3000.00 1.5 fok as=f1           # only 1.0 is available
+expect  rejected f1 FokNotFillable
+
+order   B buy 3000.00 1.0 fok as=f2
+expect  accepted f2
+expect  trade 3000.00 1.0 maker=s1 taker=f2
+expect  done s1 Filled filled=1.0
+expect  done f2 Filled filled=1.0
+
+assert  empty ETH/USDC ask
+assert  level ETH/USDC bid 2999.99 qty=1.0 orders=1

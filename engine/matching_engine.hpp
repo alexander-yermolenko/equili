@@ -1,5 +1,6 @@
 #pragma once
 
+#include "events.hpp"
 #include "ledger.hpp"
 #include "order_book.hpp"
 #include "trade.hpp"
@@ -44,10 +45,12 @@ namespace equili
 		bool Cancel(const Address&, OrderId);
 		const OrderBook& Book() const;
 		const Ledger& Balances() const;
+		std::vector<Event> TakeEvents();
 
 	private:
 		AssetId LockAsset(Side) const;
 		Amount LockRequirement(const Order&) const;
+		SubmitResult Reject(const Address&, RejectReason);
 		Quantity FillableQuantity(const Order&) const;
 		void Settle(const Trade&);
 
@@ -57,5 +60,6 @@ namespace equili
 		Ledger ledger{};
 		OrderId nextOrderId{1};
 		TradeId nextTradeId{1};
+		std::vector<Event> events{};
 	};
 }

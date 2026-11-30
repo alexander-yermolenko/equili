@@ -40,12 +40,14 @@ namespace equili
 		FeeLimitTooHigh,
 		InsufficientBalance,
 		PostOnlyWouldTake,
-		FokNotFillable
+		FokNotFillable,
+		UnknownOrder
 	};
 
 	enum class DoneReason : std::uint8_t
 	{
 		Filled,
+		Cancelled,
 		IocRemainderCancelled,
 		SelfTradePrevented
 	};

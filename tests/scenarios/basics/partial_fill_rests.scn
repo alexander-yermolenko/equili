@@ -1,0 +1,25 @@
+scenario "Partial fill, remainder rests"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B ETH 5
+expect  deposit B ETH 5
+
+order   B sell 3150.25 2.0 gtc as=b1
+expect  accepted b1
+expect  rested b1 3150.25 2.0
+
+order   A buy 3151.00 2.5 gtc as=a1
+expect  accepted a1
+expect  trade 3150.25 2.0 maker=b1 taker=a1 maker-fee=0 taker-fee=6.3005
+expect  done b1 Filled filled=2.0
+expect  rested a1 3151.00 0.5
+
+assert  balance A USDC available=2116.124 locked=1577.0755
+assert  balance A ETH available=2.0 locked=0
+assert  balance B USDC available=6300.5 locked=0
+assert  balance B ETH available=3.0 locked=0
+assert  balance FEE USDC available=6.3005 locked=0
+assert  level ETH/USDC bid 3151.00 qty=0.5 orders=1
+assert  empty ETH/USDC ask

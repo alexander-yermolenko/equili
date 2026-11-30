@@ -1,0 +1,33 @@
+scenario "Better price first, then arrival order"
+fixture standard
+
+deposit S1 ETH 10
+expect  deposit S1 ETH 10
+deposit S2 ETH 10
+expect  deposit S2 ETH 10
+deposit B USDC 100000
+expect  deposit B USDC 100000
+
+order   S1 sell 3000.00 1.0 gtc as=s1
+expect  accepted s1
+expect  rested s1 3000.00 1.0
+
+order   S2 sell 3000.00 1.0 gtc as=s2
+expect  accepted s2
+expect  rested s2 3000.00 1.0
+
+order   S1 sell 2999.00 0.5 gtc as=s3          # better price, arrives last
+expect  accepted s3
+expect  rested s3 2999.00 0.5
+
+order   B buy 3000.00 1.8 ioc as=b1
+expect  accepted b1
+expect  trade 2999.00 0.5 maker=s3 taker=b1
+expect  done s3 Filled filled=0.5
+expect  trade 3000.00 1.0 maker=s1 taker=b1
+expect  done s1 Filled filled=1.0
+expect  trade 3000.00 0.3 maker=s2 taker=b1
+expect  done b1 Filled filled=1.8
+
+assert  level ETH/USDC ask 3000.00 qty=0.7 orders=1
+assert  empty ETH/USDC bid

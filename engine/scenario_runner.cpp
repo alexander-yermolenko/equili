@@ -1,0 +1,464 @@
+#include "matching_engine.hpp"
+#include "units.hpp"
+
+#include <cstdint>
+#include <exception>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace
+{
+	constexpr equili::AssetId eth{1};
+	constexpr equili::AssetId usdc{2};
+
+	constexpr equili::MarketConfig ethUsdc // spec 4.4, market 1
+	{
+		.id = 1,
+		.baseAsset = eth,
+		.quoteAsset = usdc,
+		.lotSize = equili::Pow10(14), // 0.0001 ETH
+		.tickSize = equili::Pow10(4), // 0.01 USDC
+		.k = 1,
+		.minQuantity = 1,
+		.maxQuantity = 1'000'000'000,
+		.minPrice = 1,
+		.maxPrice = 1'000'000'000,
+		.takerFeeBps = 10,
+		.makerFeeBps = 0
+	};
+
+	// ---- numbers: the file writes decimals, the engine counts atoms, ticks and lots ----
+
+	equili::AssetId Asset(const std::string& symbol)
+	{
+		if (symbol == "ETH") return eth;
+		if (symbol == "USDC") return usdc;
+		throw std::runtime_error{"unknown asset " + symbol};
+	}
+
+	int Decimals(const equili::AssetId asset)
+	{
+		return asset == eth ? 18 : 6;
+	}
+
+	equili::Amount ToAtoms(const std::string& text, const int decimals) // "6.3005" with 6 decimals -> 6300500
+	{
+		const std::size_t dot{text.find('.')};
+		const std::string whole{text.substr(0, dot)};
+		const std::string fraction{dot == std::string::npos ? "" : text.substr(dot + 1)};
+		if (whole.empty() || fraction.size() > static_cast<std::size_t>(decimals)) throw std::runtime_error{"bad number " + text};
+		equili::Amount atoms{};
+		for (const char digit : whole + fraction)
+		{
+			if (digit < '0' || digit > '9') throw std::runtime_error{"bad number " + text};
+			atoms = atoms * 10 + static_cast<equili::Amount>(digit - '0');
+		}
+		return atoms * equili::Pow10(decimals - static_cast<int>(fraction.size()));
+	}
+
+	std::string FromAtoms(const equili::Amount atoms, const int decimals) // 6300500 with 6 decimals -> "6.3005"
+	{
+		const equili::Amount scale{equili::Pow10(decimals)};
+		std::string fraction{equili::ToString(atoms % scale)};
+		fraction.insert(0, static_cast<std::size_t>(decimals) - fraction.size(), '0');
+		while (!fraction.empty() && fraction.back() == '0') fraction.pop_back();
+		return equili::ToString(atoms / scale) + (fraction.empty() ? "" : "." + fraction);
+	}
+
+	equili::Price ToTicks(const std::string& text)
+	{
+		const equili::Amount atoms{ToAtoms(text, Decimals(usdc))};
+		if (atoms % ethUsdc.tickSize != 0) throw std::runtime_error{"price " + text + " is off the tick grid"};
+		return static_cast<equili::Price>(atoms / ethUsdc.tickSize);
+	}
+
+	equili::Quantity ToLots(const std::string& text)
+	{
+		const equili::Amount atoms{ToAtoms(text, Decimals(eth))};
+		if (atoms % ethUsdc.lotSize != 0) throw std::runtime_error{"quantity " + text + " is off the lot grid"};
+		return static_cast<equili::Quantity>(atoms / ethUsdc.lotSize);
+	}
+
+	std::string PriceText(const equili::Price ticks)
+	{
+		return FromAtoms(static_cast<equili::Amount>(ticks) * ethUsdc.tickSize, Decimals(usdc));
+	}
+
+	std::string QuantityText(const equili::Quantity lots)
+	{
+		return FromAtoms(static_cast<equili::Amount>(lots) * ethUsdc.lotSize, Decimals(eth));
+	}
+
+	// ---- words ----
+
+	std::vector<std::string> SplitWords(const std::string& line)
+	{
+		std::istringstream stream{line.substr(0, line.find('#'))}; // '#' starts a comment
+		std::vector<std::string> words{};
+		std::string word{};
+		while (stream >> word) words.push_back(word);
+		return words;
+	}
+
+	std::map<std::string, std::string> Options(const std::vector<std::string>& words, const std::size_t first) // key=value words
+	{
+		std::map<std::string, std::string> options{};
+		for (std::size_t i{first}; i < words.size(); ++i)
+		{
+			const std::size_t equals{words[i].find('=')};
+			if (equals == std::string::npos) throw std::runtime_error{"expected key=value, got " + words[i]};
+			options[words[i].substr(0, equals)] = words[i].substr(equals + 1);
+		}
+		return options;
+	}
+
+	const std::string& Word(const std::vector<std::string>& words, const std::size_t index)
+	{
+		if (index >= words.size()) throw std::runtime_error{"the line is too short"};
+		return words[index];
+	}
+
+	class ScenarioRunner
+	{
+	public:
+		void Run(const std::string& path);
+
+	private:
+		void Execute(const std::vector<std::string>&);
+		void SendOrder(const std::vector<std::string>&);
+		void TakeEvents(const std::string&);
+		void Expect(const std::vector<std::string>&);
+		void Assert(const std::vector<std::string>&);
+		void CheckAllExpected();
+		void CheckInvariants();
+		equili::Address Account(const std::string&);
+		equili::OrderId OrderIdOf(const std::string&) const;
+		std::string Describe(const equili::Event&) const;
+
+		std::optional<equili::MatchingEngine> engine{};
+		std::map<std::string, equili::Address> accounts{};       // label -> address, in order of first use
+		std::map<equili::Address, std::string> accountLabels{};  // address -> label, for messages
+		std::map<std::string, equili::OrderId> orders{};         // as=label -> orderId
+		std::map<equili::OrderId, std::string> orderLabels{};    // orderId -> label, for messages
+		std::map<equili::AssetId, equili::Amount> deposited{};   // for the conservation check
+		std::vector<equili::Event> pending{};                    // the last command's events
+		std::size_t next{};                                      // the next event an expect line compares with
+	};
+
+	void ScenarioRunner::Run(const std::string& path)
+	{
+		std::ifstream file{path};
+		if (!file) throw std::runtime_error{"can't open the file"};
+		std::string line{};
+		int number{};
+		while (std::getline(file, line))
+		{
+			++number;
+			const std::vector<std::string> words{SplitWords(line)};
+			if (words.empty()) continue;
+			try
+			{
+				Execute(words);
+			}
+			catch (const std::exception& error)
+			{
+				throw std::runtime_error{"line " + std::to_string(number) + ": " + error.what()};
+			}
+		}
+		try
+		{
+			CheckAllExpected(); // the end of the file closes the last command's expectations
+		}
+		catch (const std::exception& error)
+		{
+			throw std::runtime_error{std::string{"end of file: "} + error.what()};
+		}
+	}
+
+	void ScenarioRunner::Execute(const std::vector<std::string>& words)
+	{
+		const std::string& statement{words[0]};
+		if (statement == "expect")
+		{
+			Expect(words);
+			return;
+		}
+		CheckAllExpected(); // any other statement closes the previous command's expectations
+		if (statement == "scenario") return;
+		if (statement == "fixture")
+		{
+			if (Word(words, 1) != "standard") throw std::runtime_error{"unknown fixture " + words[1]};
+			equili::Address fee{};
+			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
+			accountLabels[fee] = "FEE";
+			engine.emplace(ethUsdc, fee);
+			return;
+		}
+		if (!engine) throw std::runtime_error{"the scenario must start with fixture standard"};
+
+		if (statement == "deposit")
+		{
+			const equili::AssetId asset{Asset(Word(words, 2))};
+			const equili::Amount amount{ToAtoms(Word(words, 3), Decimals(asset))};
+			engine->Deposit(Account(words[1]), asset, amount);
+			deposited[asset] += amount;
+			TakeEvents("");
+		}
+		else if (statement == "order")
+		{
+			SendOrder(words);
+		}
+		else if (statement == "cancel")
+		{
+			engine->Cancel(Account(Word(words, 1)), OrderIdOf(Word(words, 2)));
+			TakeEvents("");
+		}
+		else if (statement == "assert")
+		{
+			Assert(words);
+		}
+		else
+		{
+			throw std::runtime_error{"unknown or not yet supported statement: " + statement};
+		}
+	}
+
+	void ScenarioRunner::SendOrder(const std::vector<std::string>& words)
+	{
+		const std::map<std::string, std::string> options{Options(words, 6)};
+		equili::NewOrder order
+		{
+			.account = Account(Word(words, 1)),
+			.side = Word(words, 2) == "buy" ? equili::Side::Buy : equili::Side::Sell,
+			.price = ToTicks(Word(words, 3)),
+			.quantity = ToLots(Word(words, 4)),
+			.maxFeeBps = ethUsdc.takerFeeBps // spec 15.2: the default is the market's taker fee
+		};
+		if (words[2] != "buy" && words[2] != "sell") throw std::runtime_error{"expected buy or sell, got " + words[2]};
+		const std::string& timeInForce{Word(words, 5)};
+		if (timeInForce == "gtc") order.timeInForce = equili::TimeInForce::Gtc;
+		else if (timeInForce == "ioc") order.timeInForce = equili::TimeInForce::Ioc;
+		else if (timeInForce == "fok") order.timeInForce = equili::TimeInForce::Fok;
+		else if (timeInForce == "post-only") order.timeInForce = equili::TimeInForce::PostOnly;
+		else throw std::runtime_error{"unknown time in force " + timeInForce};
+
+		std::string label{};
+		for (const auto& [key, value] : options)
+		{
+			if (key == "as") label = value;
+			else if (key == "maxfee") order.maxFeeBps = static_cast<equili::Bps>(std::stoi(value));
+			else throw std::runtime_error{"order option " + key + " is not supported yet"};
+		}
+		engine->Submit(order);
+		TakeEvents(label);
+	}
+
+	void ScenarioRunner::TakeEvents(const std::string& label)
+	{
+		pending = engine->TakeEvents();
+		next = 0;
+		for (const equili::Event& event : pending)
+		{
+			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
+			if (accepted != nullptr && !label.empty()) // the order gets its label as soon as it has an id
+			{
+				orders[label] = accepted->orderId;
+				orderLabels[accepted->orderId] = label;
+			}
+		}
+		CheckInvariants();
+	}
+
+	void ScenarioRunner::Expect(const std::vector<std::string>& words)
+	{
+		const std::string& kind{Word(words, 1)};
+		if (next >= pending.size()) throw std::runtime_error{"expected " + kind + ", but there are no more events"};
+		const equili::Event& event{pending[next++]};
+		bool matches{};
+
+		if (kind == "deposit")
+		{
+			const auto* deposit{std::get_if<equili::DepositCredited>(&event)};
+			const equili::AssetId asset{Asset(Word(words, 3))};
+			matches = deposit != nullptr && deposit->account == Account(Word(words, 2)) && deposit->asset == asset && deposit->amount == ToAtoms(Word(words, 4), Decimals(asset));
+		}
+		else if (kind == "accepted")
+		{
+			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
+			matches = accepted != nullptr && accepted->orderId == OrderIdOf(Word(words, 2));
+		}
+		else if (kind == "rejected")
+		{
+			const auto* rejected{std::get_if<equili::OrderRejected>(&event)};
+			matches = rejected != nullptr && equili::Name(rejected->reason) == Word(words, 3);
+		}
+		else if (kind == "trade")
+		{
+			const auto* trade{std::get_if<equili::Trade>(&event)};
+			const std::map<std::string, std::string> options{Options(words, 4)};
+			matches = trade != nullptr && trade->price == ToTicks(Word(words, 2)) && trade->quantity == ToLots(Word(words, 3));
+			for (const auto& [key, value] : options)
+			{
+				if (!matches) break;
+				if (key == "maker") matches = trade->makerOrderId == OrderIdOf(value);
+				else if (key == "taker") matches = trade->takerOrderId == OrderIdOf(value);
+				else if (key == "maker-fee") matches = trade->makerFee == ToAtoms(value, Decimals(usdc));
+				else if (key == "taker-fee") matches = trade->takerFee == ToAtoms(value, Decimals(usdc));
+				else throw std::runtime_error{"unknown trade field " + key};
+			}
+		}
+		else if (kind == "rested")
+		{
+			const auto* rested{std::get_if<equili::OrderRested>(&event)};
+			matches = rested != nullptr && rested->orderId == OrderIdOf(Word(words, 2)) && rested->price == ToTicks(Word(words, 3)) && rested->remaining == ToLots(Word(words, 4));
+		}
+		else if (kind == "done")
+		{
+			const auto* done{std::get_if<equili::OrderDone>(&event)};
+			const std::map<std::string, std::string> options{Options(words, 4)};
+			matches = done != nullptr && done->orderId == OrderIdOf(Word(words, 2)) && equili::Name(done->reason) == Word(words, 3);
+			if (matches && options.contains("filled")) matches = done->filled == ToLots(options.at("filled"));
+		}
+		else if (kind == "cancel-rejected")
+		{
+			const auto* rejected{std::get_if<equili::CancelRejected>(&event)};
+			matches = rejected != nullptr && rejected->orderId == OrderIdOf(Word(words, 2));
+		}
+		else
+		{
+			throw std::runtime_error{"unknown or not yet supported expectation: " + kind};
+		}
+
+		if (!matches) throw std::runtime_error{"expected " + kind + ", but the engine reported: " + Describe(event)};
+	}
+
+	void ScenarioRunner::Assert(const std::vector<std::string>& words)
+	{
+		const std::string& kind{Word(words, 1)};
+		if (kind == "balance")
+		{
+			const equili::AssetId asset{Asset(Word(words, 3))};
+			const std::map<std::string, std::string> options{Options(words, 4)};
+			const equili::Balance balance{engine->Balances().Get(Account(Word(words, 2)), asset)};
+			if (options.contains("available") && balance.available != ToAtoms(options.at("available"), Decimals(asset))) throw std::runtime_error{"available is " + FromAtoms(balance.available, Decimals(asset))};
+			if (options.contains("locked") && balance.locked != ToAtoms(options.at("locked"), Decimals(asset))) throw std::runtime_error{"locked is " + FromAtoms(balance.locked, Decimals(asset))};
+			return;
+		}
+		if (Word(words, 2) != "ETH/USDC") throw std::runtime_error{"unknown market " + words[2]};
+		const equili::Side side{Word(words, 3) == "bid" ? equili::Side::Buy : equili::Side::Sell};
+		if (kind == "level")
+		{
+			const equili::Price price{ToTicks(Word(words, 4))};
+			const std::map<std::string, std::string> options{Options(words, 5)};
+			const equili::Quantity quantity{engine->Book().LevelQuantity(side, price)};
+			const std::size_t count{engine->Book().LevelOrderCount(side, price)};
+			if (options.contains("qty") && quantity != ToLots(options.at("qty"))) throw std::runtime_error{"the level holds " + QuantityText(quantity)};
+			if (options.contains("orders") && count != std::stoul(options.at("orders"))) throw std::runtime_error{"the level has " + std::to_string(count) + " orders"};
+		}
+		else if (kind == "empty")
+		{
+			const std::optional<equili::Price> best{side == equili::Side::Buy ? engine->Book().BestBid() : engine->Book().BestAsk()};
+			if (best.has_value()) throw std::runtime_error{"the side is not empty: best price " + PriceText(*best)};
+		}
+		else
+		{
+			throw std::runtime_error{"unknown assertion: " + kind};
+		}
+	}
+
+	void ScenarioRunner::CheckAllExpected()
+	{
+		if (next < pending.size()) throw std::runtime_error{"the engine also reported " + Describe(pending[next]) + ", but no expect line matches it"};
+	}
+
+	void ScenarioRunner::CheckInvariants()
+	{
+		for (const equili::AssetId asset : {eth, usdc}) // spec 10.5: no money appears or disappears
+		{
+			if (engine->Balances().Total(asset) != deposited[asset]) throw std::runtime_error{"conservation is broken"};
+		}
+		std::map<equili::Address, equili::Amount> lockedUsdc{}; // spec 10.2: locks match the resting orders
+		std::map<equili::Address, equili::Amount> lockedEth{};
+		engine->Book().ForEachOrder(equili::Side::Buy, [&](const equili::Order& order)
+		{
+			lockedUsdc[order.account] += equili::BuyLock(ethUsdc, order.price, order.remaining, order.maxFeeBps);
+			return true;
+		});
+		engine->Book().ForEachOrder(equili::Side::Sell, [&](const equili::Order& order)
+		{
+			lockedEth[order.account] += equili::BaseAmount(ethUsdc, order.remaining);
+			return true;
+		});
+		for (const auto& [address, label] : accountLabels)
+		{
+			if (engine->Balances().Get(address, usdc).locked != lockedUsdc[address] || engine->Balances().Get(address, eth).locked != lockedEth[address]) throw std::runtime_error{"the locks of " + label + " don't match its orders"};
+		}
+	}
+
+	equili::Address ScenarioRunner::Account(const std::string& label)
+	{
+		if (label == "FEE")
+		{
+			equili::Address fee{};
+			fee.fill(0xFF);
+			return fee;
+		}
+		const auto found{accounts.find(label)};
+		if (found != accounts.end()) return found->second;
+		const std::size_t number{accounts.size() + 1}; // 0x00...01, 0x00...02 and so on (spec 15.1)
+		equili::Address address{};
+		address[18] = static_cast<std::uint8_t>(number >> 8);
+		address[19] = static_cast<std::uint8_t>(number & 0xFF);
+		accounts[label] = address;
+		accountLabels[address] = label;
+		return address;
+	}
+
+	equili::OrderId ScenarioRunner::OrderIdOf(const std::string& label) const
+	{
+		const auto found{orders.find(label)};
+		return found == orders.end() ? 0 : found->second; // 0: no order has this id
+	}
+
+	std::string ScenarioRunner::Describe(const equili::Event& event) const
+	{
+		const auto account{[&](const equili::Address& address) { return accountLabels.contains(address) ? accountLabels.at(address) : "?"; }};
+		const auto order{[&](const equili::OrderId id) { return orderLabels.contains(id) ? orderLabels.at(id) : "order" + std::to_string(id); }};
+		if (const auto* e{std::get_if<equili::DepositCredited>(&event)}) return "deposit " + account(e->account) + " " + (e->asset == eth ? "ETH " : "USDC ") + FromAtoms(e->amount, Decimals(e->asset));
+		if (const auto* e{std::get_if<equili::OrderAccepted>(&event)}) return "accepted " + order(e->orderId);
+		if (const auto* e{std::get_if<equili::OrderRejected>(&event)}) return std::string{"rejected "} + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::Trade>(&event)}) return "trade " + PriceText(e->price) + " " + QuantityText(e->quantity) + " maker=" + order(e->makerOrderId) + " taker=" + order(e->takerOrderId) + " maker-fee=" + FromAtoms(e->makerFee, 6) + " taker-fee=" + FromAtoms(e->takerFee, 6);
+		if (const auto* e{std::get_if<equili::OrderRested>(&event)}) return "rested " + order(e->orderId) + " " + PriceText(e->price) + " " + QuantityText(e->remaining);
+		if (const auto* e{std::get_if<equili::OrderDone>(&event)}) return "done " + order(e->orderId) + " " + equili::Name(e->reason) + " filled=" + QuantityText(e->filled);
+		if (const auto* e{std::get_if<equili::CancelRejected>(&event)}) return "cancel-rejected " + order(e->orderId);
+		return "?";
+	}
+}
+
+int main(const int argc, char* argv[])
+{
+	int passed{};
+	for (int i{1}; i < argc; ++i)
+	{
+		ScenarioRunner runner{};
+		try
+		{
+			runner.Run(argv[i]);
+			std::cout << "PASS " << argv[i] << '\n';
+			++passed;
+		}
+		catch (const std::exception& error)
+		{
+			std::cout << "FAIL " << argv[i] << ", " << error.what() << '\n';
+		}
+	}
+	std::cout << passed << " of " << argc - 1 << " scenarios passed\n";
+	return passed == argc - 1 ? 0 : 1;
+}
