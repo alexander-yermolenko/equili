@@ -10,14 +10,14 @@ order   S sell 3000.00 1.0 gtc as=s1
 expect  accepted s1
 expect  rested s1 3000.00 1.0
 
-order   B buy 3000.00 1.0 post-only as=p1     # would take s1
+order   B buy 3000.00 1.0 post-only as=p1
 expect  rejected p1 PostOnlyWouldTake
 
 order   B buy 2999.99 1.0 post-only as=p2
 expect  accepted p2
 expect  rested p2 2999.99 1.0
 
-order   B buy 3000.00 1.5 fok as=f1           # only 1.0 is available
+order   B buy 3000.00 1.5 fok as=f1
 expect  rejected f1 FokNotFillable
 
 order   B buy 3000.00 1.0 fok as=f2

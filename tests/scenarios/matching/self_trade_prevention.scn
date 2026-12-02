@@ -12,7 +12,7 @@ order   B sell 3000.00 1.0 gtc as=b1
 expect  accepted b1
 expect  rested b1 3000.00 1.0
 
-order   A sell 3000.00 1.0 gtc as=a1           # A's own ask, queued behind b1
+order   A sell 3000.00 1.0 gtc as=a1
 expect  accepted a1
 expect  rested a1 3000.00 1.0
 

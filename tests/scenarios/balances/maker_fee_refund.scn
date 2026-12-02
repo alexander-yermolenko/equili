@@ -1,0 +1,22 @@
+scenario "A resting buy gets back the fee it reserved but didn't pay"
+fixture standard
+
+deposit C USDC 10000
+expect  deposit C USDC 10000
+deposit D ETH 1
+expect  deposit D ETH 1
+
+order   C buy 3150.00 1.0 gtc as=c1
+expect  accepted c1
+expect  rested c1 3150.00 1.0
+
+order   D sell 3150.00 0.4 gtc as=d1
+expect  accepted d1
+expect  trade 3150.00 0.4 maker=c1 taker=d1 maker-fee=0 taker-fee=1.26
+expect  done d1 Filled filled=0.4
+
+assert  balance C USDC available=6848.11 locked=1891.89
+assert  balance C ETH available=0.4 locked=0
+assert  balance D USDC available=1258.74 locked=0
+assert  balance FEE USDC available=1.26 locked=0
+assert  level ETH/USDC bid 3150.00 qty=0.6 orders=1

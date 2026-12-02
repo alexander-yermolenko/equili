@@ -1,0 +1,30 @@
+scenario "IOC trades what it can and cancels the rest"
+fixture standard
+
+deposit S ETH 10
+expect  deposit S ETH 10
+deposit B USDC 100000
+expect  deposit B USDC 100000
+
+order   S sell 3000.00 1.0 gtc as=s1
+expect  accepted s1
+expect  rested s1 3000.00 1.0
+
+order   S sell 3010.00 1.0 gtc as=s2
+expect  accepted s2
+expect  rested s2 3010.00 1.0
+
+order   B buy 3000.00 1.5 ioc as=b1
+expect  accepted b1
+expect  trade 3000.00 1.0 maker=s1 taker=b1 taker-fee=3
+expect  done s1 Filled filled=1.0
+expect  done b1 IocRemainderCancelled filled=1.0
+
+order   B buy 3200.00 0.3 ioc as=m1
+expect  accepted m1
+expect  trade 3010.00 0.3 maker=s2 taker=m1
+expect  done m1 Filled filled=0.3
+
+assert  empty ETH/USDC bid
+assert  level ETH/USDC ask 3010.00 qty=0.7 orders=1
+assert  balance B USDC available=96093.097 locked=0

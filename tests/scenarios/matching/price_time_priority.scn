@@ -16,7 +16,7 @@ order   S2 sell 3000.00 1.0 gtc as=s2
 expect  accepted s2
 expect  rested s2 3000.00 1.0
 
-order   S1 sell 2999.00 0.5 gtc as=s3          # better price, arrives last
+order   S1 sell 2999.00 0.5 gtc as=s3
 expect  accepted s3
 expect  rested s3 2999.00 0.5
 

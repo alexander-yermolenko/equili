@@ -1,0 +1,29 @@
+scenario "Each check rejects with its own reason"
+fixture standard
+
+deposit A USDC 1000
+expect  deposit A USDC 1000
+
+order   Z buy 3000.00 0.1 gtc as=z1
+expect  rejected z1 UnknownAccount
+
+order   A buy 0 0.1 gtc as=r1
+expect  rejected r1 InvalidPrice
+
+order   A buy 3000.00 0 gtc as=r2
+expect  rejected r2 InvalidQuantity
+
+order   A buy 3000.00 0.1 gtc maxfee=5 as=r3
+expect  rejected r3 FeeLimitTooLow
+
+order   A buy 3000.00 0.1 gtc maxfee=1001 as=r4
+expect  rejected r4 FeeLimitTooHigh
+
+order   A buy 3000.00 1.0 gtc as=r5
+expect  rejected r5 InsufficientBalance
+
+order   A buy 3000.00 0.3 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 0.3
+
+assert  balance A USDC available=99.1 locked=900.9

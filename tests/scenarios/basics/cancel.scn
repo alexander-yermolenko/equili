@@ -1,0 +1,29 @@
+scenario "Only the owner can cancel, and a cancel returns the lock"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B ETH 5
+expect  deposit B ETH 5
+
+order   A buy 3000.00 2.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 2.0
+
+order   B sell 3000.00 0.5 gtc as=b1
+expect  accepted b1
+expect  trade 3000.00 0.5 maker=a1 taker=b1
+expect  done b1 Filled filled=0.5
+
+cancel  B a1
+expect  cancel-rejected a1
+
+cancel  A a1
+expect  done a1 Cancelled filled=0.5
+
+cancel  A a1
+expect  cancel-rejected a1
+
+assert  balance A USDC available=8500 locked=0
+assert  balance A ETH available=0.5 locked=0
+assert  empty ETH/USDC bid
