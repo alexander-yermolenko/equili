@@ -1,3 +1,2 @@
-engine/engine
-engine/run_scenarios
+build/
 .env
