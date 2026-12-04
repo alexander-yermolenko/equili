@@ -6,7 +6,6 @@
 #include "trade.hpp"
 #include "types.hpp"
 
-#include <optional>
 #include <vector>
 
 namespace equili
@@ -21,28 +20,14 @@ namespace equili
 		Bps maxFeeBps{};
 	};
 
-	struct SubmitResult
-	{
-		std::optional<RejectReason> rejectReason{};
-		OrderId orderId{};
-		std::vector<Trade> trades{};
-		std::optional<DoneReason> doneReason{};
-		Quantity rested{};
-
-		bool Accepted() const
-		{
-			return !rejectReason.has_value();
-		}
-	};
-
 	class MatchingEngine
 	{
 	public:
 		MatchingEngine(const MarketConfig&, const Address&);
 
 		void Deposit(const Address&, AssetId, Amount);
-		SubmitResult Submit(const NewOrder&);
-		bool Cancel(const Address&, OrderId);
+		void Submit(const NewOrder&);
+		void Cancel(const Address&, OrderId);
 		const OrderBook& Book() const;
 		const Ledger& Balances() const;
 		std::vector<Event> TakeEvents();
@@ -50,7 +35,7 @@ namespace equili
 	private:
 		AssetId LockAsset(Side) const;
 		Amount LockRequirement(const Order&) const;
-		SubmitResult Reject(const Address&, RejectReason);
+		void Reject(const Address&, RejectReason);
 		Quantity FillableQuantity(const Order&) const;
 		void Settle(const Trade&);
 

@@ -150,6 +150,8 @@ namespace
 		std::map<equili::AssetId, equili::Amount> deposited{};   // for the conservation check
 		std::vector<equili::Event> pending{};                    // the last command's events
 		std::size_t next{};                                      // the next event an expect line compares with
+		equili::OrderId lastOrderId{};                           // ids must count up without gaps
+		equili::TradeId lastTradeId{};
 	};
 
 	void ScenarioRunner::Run(const std::string& path)
@@ -266,11 +268,18 @@ namespace
 		next = 0;
 		for (const equili::Event& event : pending)
 		{
-			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
-			if (accepted != nullptr && !label.empty()) // the order gets its label as soon as it has an id
+			if (const auto* accepted{std::get_if<equili::OrderAccepted>(&event)})
 			{
-				orders[label] = accepted->orderId;
-				orderLabels[accepted->orderId] = label;
+				if (accepted->orderId != ++lastOrderId) throw std::runtime_error{"order ids must go 1, 2, 3 and so on, without gaps"};
+				if (!label.empty()) // the order gets its label as soon as it has an id
+				{
+					orders[label] = accepted->orderId;
+					orderLabels[accepted->orderId] = label;
+				}
+			}
+			else if (const auto* trade{std::get_if<equili::Trade>(&event)})
+			{
+				if (trade->id != ++lastTradeId) throw std::runtime_error{"trade ids must go 1, 2, 3 and so on, without gaps"};
 			}
 		}
 		CheckInvariants();

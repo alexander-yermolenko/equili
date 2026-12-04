@@ -34,7 +34,7 @@ namespace equili
 		events.push_back(DepositCredited{.account = account, .asset = asset, .amount = amount});
 	}
 
-	SubmitResult MatchingEngine::Submit(const NewOrder& request)
+	void MatchingEngine::Submit(const NewOrder& request)
 	{
 		Order taker
 		{
@@ -62,9 +62,7 @@ namespace equili
 		}
 		if (request.timeInForce == TimeInForce::Fok && FillableQuantity(taker) < taker.quantity) return Reject(taker.account, RejectReason::FokNotFillable);
 
-		SubmitResult result{};
 		taker.id = nextOrderId++;
-		result.orderId = taker.id;
 		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps});
 		ledger.Lock(taker.account, lockAsset, lock);
 		Amount takerLocked{lock};
@@ -99,7 +97,6 @@ namespace equili
 				.makerFee = Fee(notional, std::min(market.makerFeeBps, maker->maxFeeBps)),
 				.takerFee = Fee(notional, std::min(market.takerFeeBps, taker.maxFeeBps))
 			};
-			result.trades.push_back(trade);
 			events.push_back(trade);
 			Settle(trade);
 
@@ -120,48 +117,37 @@ namespace equili
 			book.FillBest(makerSide, quantity);
 		}
 
-		if (taker.remaining == 0)
-		{
-			result.doneReason = DoneReason::Filled;
-		}
-		else if (selfTrade)
-		{
-			result.doneReason = DoneReason::SelfTradePrevented;
-		}
-		else if (request.timeInForce == TimeInForce::Gtc || request.timeInForce == TimeInForce::PostOnly)
+		const bool rests{taker.remaining > 0 && !selfTrade && (request.timeInForce == TimeInForce::Gtc || request.timeInForce == TimeInForce::PostOnly)};
+		if (rests)
 		{
 			book.Add(taker);
-			result.rested = taker.remaining;
 			events.push_back(OrderRested{.orderId = taker.id, .price = taker.price, .remaining = taker.remaining});
 		}
 		else
 		{
-			result.doneReason = DoneReason::IocRemainderCancelled;
-		}
-		if (result.doneReason.has_value())
-		{
-			events.push_back(OrderDone{.orderId = taker.id, .account = taker.account, .reason = *result.doneReason, .filled = taker.quantity - taker.remaining, .remaining = taker.remaining});
+			DoneReason reason{DoneReason::IocRemainderCancelled};
+			if (taker.remaining == 0) reason = DoneReason::Filled;
+			else if (selfTrade) reason = DoneReason::SelfTradePrevented;
+			events.push_back(OrderDone{.orderId = taker.id, .account = taker.account, .reason = reason, .filled = taker.quantity - taker.remaining, .remaining = taker.remaining});
 		}
 
-		const Amount keep{result.rested > 0 ? LockRequirement(taker) : 0};
+		const Amount keep{rests ? LockRequirement(taker) : 0};
 		ledger.Unlock(taker.account, lockAsset, takerLocked - keep);
-		return result;
 	}
 
-	bool MatchingEngine::Cancel(const Address& account, const OrderId id)
+	void MatchingEngine::Cancel(const Address& account, const OrderId id)
 	{
 		const Order* order{book.Find(id)};
 		if (order == nullptr || order->account != account)
 		{
 			events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
-			return false;
+			return;
 		}
 		const AssetId asset{LockAsset(order->side)};
 		const Amount lock{LockRequirement(*order)};
 		events.push_back(OrderDone{.orderId = id, .account = account, .reason = DoneReason::Cancelled, .filled = order->quantity - order->remaining, .remaining = order->remaining});
 		book.Cancel(id);
 		ledger.Unlock(account, asset, lock);
-		return true;
 	}
 
 	const OrderBook& MatchingEngine::Book() const
@@ -218,9 +204,8 @@ namespace equili
 		return std::exchange(events, {});
 	}
 
-	SubmitResult MatchingEngine::Reject(const Address& account, const RejectReason reason)
+	void MatchingEngine::Reject(const Address& account, const RejectReason reason)
 	{
 		events.push_back(OrderRejected{.account = account, .reason = reason});
-		return SubmitResult{.rejectReason = reason};
 	}
 }

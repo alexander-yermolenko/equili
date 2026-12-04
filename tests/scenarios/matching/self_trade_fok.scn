@@ -1,0 +1,22 @@
+scenario "FOK can't skip the account's own order"
+fixture standard
+
+deposit A ETH 10
+expect  deposit A ETH 10
+deposit A USDC 100000
+expect  deposit A USDC 100000
+deposit B ETH 10
+expect  deposit B ETH 10
+
+order   A sell 3000.00 1.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+
+order   B sell 3000.00 1.0 gtc as=b1
+expect  accepted b1
+expect  rested b1 3000.00 1.0
+
+order   A buy 3000.00 1.0 fok as=a2
+expect  rejected a2 FokNotFillable
+
+assert  level ETH/USDC ask 3000.00 qty=2.0 orders=2

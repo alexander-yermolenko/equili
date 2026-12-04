@@ -1,0 +1,26 @@
+scenario "A sell trades at the bid's price, and its remainder rests as an ask"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit S ETH 10
+expect  deposit S ETH 10
+
+order   A buy 3151.00 0.5 gtc as=a1
+expect  accepted a1
+expect  rested a1 3151.00 0.5
+
+order   S sell 3150.00 0.8 gtc as=s1
+expect  accepted s1
+expect  trade 3151.00 0.5 maker=a1 taker=s1 maker-fee=0 taker-fee=1.5755
+expect  done a1 Filled filled=0.5
+expect  rested s1 3150.00 0.3
+
+cancel  A a1
+expect  cancel-rejected a1
+
+assert  empty ETH/USDC bid
+assert  level ETH/USDC ask 3150.00 qty=0.3 orders=1
+assert  balance S USDC available=1573.9245 locked=0
+assert  balance S ETH available=9.2 locked=0.3
+assert  balance A USDC available=8424.5 locked=0
