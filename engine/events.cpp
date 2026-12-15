@@ -1,4 +1,5 @@
 #include "events.hpp"
+#include "types.hpp"
 
 namespace equili
 {
@@ -6,7 +7,10 @@ namespace equili
 	{
 		switch (reason)
 		{
+			case RejectReason::UnknownMarket: return "UnknownMarket";
+			case RejectReason::MarketHalted: return "MarketHalted";
 			case RejectReason::UnknownAccount: return "UnknownAccount";
+			case RejectReason::UnknownAsset: return "UnknownAsset";
 			case RejectReason::InvalidPrice: return "InvalidPrice";
 			case RejectReason::InvalidQuantity: return "InvalidQuantity";
 			case RejectReason::FeeLimitTooLow: return "FeeLimitTooLow";
@@ -15,6 +19,10 @@ namespace equili
 			case RejectReason::PostOnlyWouldTake: return "PostOnlyWouldTake";
 			case RejectReason::FokNotFillable: return "FokNotFillable";
 			case RejectReason::UnknownOrder: return "UnknownOrder";
+			case RejectReason::DuplicateAsset: return "DuplicateAsset";
+			case RejectReason::InvalidAsset: return "InvalidAsset";
+			case RejectReason::DuplicateMarket: return "DuplicateMarket";
+			case RejectReason::InvalidMarket: return "InvalidMarket";
 		}
 		return "?";
 	}
@@ -27,6 +35,27 @@ namespace equili
 			case DoneReason::Cancelled: return "Cancelled";
 			case DoneReason::IocRemainderCancelled: return "IocRemainderCancelled";
 			case DoneReason::SelfTradePrevented: return "SelfTradePrevented";
+		}
+		return "?";
+	}
+
+	const char* Name(const MarketStatus status)
+	{
+		switch (status)
+		{
+			case MarketStatus::Open: return "Open";
+			case MarketStatus::Halted: return "Halted";
+		}
+		return "?";
+	}
+
+	const char* Name(const CommandType command)
+	{
+		switch (command)
+		{
+			case CommandType::AddAsset: return "AddAsset";
+			case CommandType::AddMarket: return "AddMarket";
+			case CommandType::SetMarketStatus: return "SetMarketStatus";
 		}
 		return "?";
 	}

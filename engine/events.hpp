@@ -3,10 +3,36 @@
 #include "trade.hpp"
 #include "types.hpp"
 
+#include <cstdint>
+#include <string>
 #include <variant>
 
 namespace equili
 {
+	struct AssetAdded
+	{
+		AssetId assetId{};
+		std::string symbol{};
+		std::uint8_t decimals{};
+	};
+
+	struct MarketAdded
+	{
+		MarketConfig market{};
+	};
+
+	struct MarketStatusChanged
+	{
+		MarketId marketId{};
+		MarketStatus status{};
+	};
+
+	struct AdminRejected
+	{
+		CommandType commandType{};
+		RejectReason reason{};
+	};
+
 	struct DepositCredited
 	{
 		Address account{};
@@ -18,6 +44,7 @@ namespace equili
 	{
 		OrderId orderId{};
 		Address account{};
+		MarketId marketId{};
 		Side side{};
 		TimeInForce timeInForce{};
 		Price price{};
@@ -28,6 +55,7 @@ namespace equili
 	struct OrderRejected
 	{
 		Address account{};
+		MarketId marketId{};
 		RejectReason reason{};
 	};
 
@@ -42,6 +70,7 @@ namespace equili
 	{
 		OrderId orderId{};
 		Address account{};
+		MarketId marketId{};
 		DoneReason reason{};
 		Quantity filled{};
 		Quantity remaining{};
@@ -54,8 +83,10 @@ namespace equili
 		RejectReason reason{};
 	};
 
-	using Event = std::variant<DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected>;
+	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected>;
 
 	const char* Name(RejectReason);
 	const char* Name(DoneReason);
+	const char* Name(MarketStatus);
+	const char* Name(CommandType);
 }

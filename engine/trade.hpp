@@ -7,6 +7,7 @@ namespace equili
 	struct Trade
 	{
 		TradeId id{};
+		MarketId marketId{};
 		Price price{};
 		Quantity quantity{};
 		Amount quoteAmount{};

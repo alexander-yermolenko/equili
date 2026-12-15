@@ -1,10 +1,12 @@
 #include "matching_engine.hpp"
 #include "events.hpp"
+#include "fatal.hpp"
 #include "ledger.hpp"
 #include "types.hpp"
 #include "units.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace equili
@@ -22,20 +24,100 @@ namespace equili
 		{
 			return taker.side == Side::Buy ? makerPrice <= taker.price : makerPrice >= taker.price;
 		}
+
+		AssetId LockAsset(const MarketConfig& market, const Side side)
+		{
+			return side == Side::Buy ? market.quoteAsset : market.baseAsset;
+		}
+
+		Amount LockRequirement(const MarketConfig& market, const Order& order)
+		{
+			return order.side == Side::Buy ? BuyLock(market, order.price, order.remaining, order.maxFeeBps) : BaseAmount(market, order.remaining);
+		}
+
+		Quantity FillableQuantity(const OrderBook& book, const Order& taker)
+		{
+			Quantity fillable{};
+			book.ForEachOrder(Opposite(taker.side), [&](const Order& maker)
+			{
+				if (!Crosses(taker, maker.price) || maker.account == taker.account) return false;
+				fillable += maker.remaining;
+				return fillable < taker.quantity;
+			});
+
+			return fillable;
+		}
+
+		bool ValidSymbol(const std::string& symbol)
+		{
+			if (symbol.empty() || symbol.size() > 16) return false;
+			for (const char c : symbol)
+			{
+				const bool letter{(c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')};
+				const bool digit{c >= '0' && c <= '9'};
+				if (!letter && !digit && c != '.' && c != '-' && c != '_') return false;
+			}
+
+			return true;
+		}
 	}
 
-	MatchingEngine::MatchingEngine(const MarketConfig& config, const Address& feeAddress) : market{config}, feeAccount{feeAddress}
+	MatchingEngine::MatchingEngine(const Address& feeAddress) : feeAccount{feeAddress}
 	{
+	}
+
+	void MatchingEngine::AddAsset(const AssetId id, const std::string& symbol, const std::uint8_t decimals)
+	{
+		const CommandType command{CommandType::AddAsset};
+		if (assets.contains(id)) return AdminReject(command, RejectReason::DuplicateAsset);
+		if (id == 0 || !ValidSymbol(symbol) || decimals > 36) return AdminReject(command, RejectReason::InvalidAsset);
+
+		assets[id] = Asset{.id = id, .symbol = symbol, .decimals = decimals};
+		events.push_back(AssetAdded{.assetId = id, .symbol = symbol, .decimals = decimals});
+	}
+
+	void MatchingEngine::AddMarket(const MarketConfig& config)
+	{
+		const CommandType command{CommandType::AddMarket};
+		if (markets.contains(config.id)) return AdminReject(command, RejectReason::DuplicateMarket);
+		if (!assets.contains(config.baseAsset) || !assets.contains(config.quoteAsset)) return AdminReject(command, RejectReason::UnknownAsset);
+
+		const std::optional<Amount> k{UnitFactor(config.lotSize, config.tickSize, assets.at(config.baseAsset).decimals)};
+		const bool rangesValid{config.minQuantity >= 1 && config.minQuantity <= config.maxQuantity && config.minPrice >= 1 && config.minPrice <= config.maxPrice};
+		const bool productFits{rangesValid && static_cast<Amount>(config.maxPrice) * static_cast<Amount>(config.maxQuantity) <= Pow10(18)};
+		const bool feesValid{config.takerFeeBps <= maxAllowedFeeBps && config.makerFeeBps <= maxAllowedFeeBps};
+		if (config.id == 0 || config.baseAsset == config.quoteAsset || !k.has_value() || !rangesValid || !productFits || !feesValid) return AdminReject(command, RejectReason::InvalidMarket);
+
+		Market& market{markets[config.id]};
+		market.config = config;
+		market.config.k = *k;
+		events.push_back(MarketAdded{.market = market.config});
+	}
+
+	void MatchingEngine::SetMarketStatus(const MarketId id, const MarketStatus status)
+	{
+		const auto found{markets.find(id)};
+		if (found == markets.end()) return AdminReject(CommandType::SetMarketStatus, RejectReason::UnknownMarket);
+
+		found->second.status = status;
+		events.push_back(MarketStatusChanged{.marketId = id, .status = status});
 	}
 
 	void MatchingEngine::Deposit(const Address & account, const AssetId asset, const Amount amount)
 	{
+		if (!assets.contains(asset) || amount == 0) Fatal("a deposit must be of a listed asset and more than 0");
 		ledger.Credit(account, asset, amount);
 		events.push_back(DepositCredited{.account = account, .asset = asset, .amount = amount});
 	}
 
 	void MatchingEngine::Submit(const NewOrder& request)
 	{
+		const auto found{markets.find(request.marketId)};
+		if (found == markets.end()) return Reject(request, RejectReason::UnknownMarket);
+		if (found->second.status != MarketStatus::Open) return Reject(request, RejectReason::MarketHalted);
+		const MarketConfig& market{found->second.config};
+		OrderBook& book{found->second.book};
+
 		Order taker
 		{
 			.account = request.account,
@@ -46,24 +128,24 @@ namespace equili
 			.maxFeeBps = request.maxFeeBps
 		};
 		const Side makerSide{Opposite(taker.side)};
-		const AssetId lockAsset{LockAsset(taker.side)};
+		const AssetId lockAsset{LockAsset(market, taker.side)};
 
-		if (!ledger.HasAccount(taker.account)) return Reject(taker.account, RejectReason::UnknownAccount);
-		if (taker.price < market.minPrice || taker.price > market.maxPrice) return Reject(taker.account, RejectReason::InvalidPrice);
-		if (taker.quantity < market.minQuantity || taker.quantity > market.maxQuantity) return Reject(taker.account, RejectReason::InvalidQuantity);
-		if (taker.maxFeeBps < market.takerFeeBps) return Reject(taker.account, RejectReason::FeeLimitTooLow);
-		if (taker.maxFeeBps > maxAllowedFeeBps) return Reject(taker.account, RejectReason::FeeLimitTooHigh);
-		const Amount lock{LockRequirement(taker)};
-		if (ledger.Get(taker.account, lockAsset).available < lock) return Reject(taker.account, RejectReason::InsufficientBalance);
+		if (!ledger.HasAccount(taker.account)) return Reject(request, RejectReason::UnknownAccount);
+		if (taker.price < market.minPrice || taker.price > market.maxPrice) return Reject(request, RejectReason::InvalidPrice);
+		if (taker.quantity < market.minQuantity || taker.quantity > market.maxQuantity) return Reject(request, RejectReason::InvalidQuantity);
+		if (taker.maxFeeBps < market.takerFeeBps) return Reject(request, RejectReason::FeeLimitTooLow);
+		if (taker.maxFeeBps > maxAllowedFeeBps) return Reject(request, RejectReason::FeeLimitTooHigh);
+		const Amount lock{LockRequirement(market, taker)};
+		if (ledger.Get(taker.account, lockAsset).available < lock) return Reject(request, RejectReason::InsufficientBalance);
 		if (request.timeInForce == TimeInForce::PostOnly)
 		{
 			const Order* best{book.BestOrder(makerSide)};
-			if (best != nullptr && Crosses(taker, best->price)) return Reject(taker.account, RejectReason::PostOnlyWouldTake);
+			if (best != nullptr && Crosses(taker, best->price)) return Reject(request, RejectReason::PostOnlyWouldTake);
 		}
-		if (request.timeInForce == TimeInForce::Fok && FillableQuantity(taker) < taker.quantity) return Reject(taker.account, RejectReason::FokNotFillable);
+		if (request.timeInForce == TimeInForce::Fok && FillableQuantity(book, taker) < taker.quantity) return Reject(request, RejectReason::FokNotFillable);
 
 		taker.id = nextOrderId++;
-		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps});
+		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps});
 		ledger.Lock(taker.account, lockAsset, lock);
 		Amount takerLocked{lock};
 
@@ -86,6 +168,7 @@ namespace equili
 			const Trade trade
 			{
 				.id = nextTradeId++,
+				.marketId = market.id,
 				.price = maker->price,
 				.quantity = quantity,
 				.quoteAmount = notional,
@@ -98,7 +181,7 @@ namespace equili
 				.takerFee = Fee(notional, std::min(market.takerFeeBps, taker.maxFeeBps))
 			};
 			events.push_back(trade);
-			Settle(trade);
+			Settle(market, trade);
 
 			const Amount takerPaid{taker.side == Side::Buy ? notional + trade.takerFee : base};
 			const Amount makerPaid{maker->side == Side::Buy ? notional + trade.makerFee : base};
@@ -106,12 +189,12 @@ namespace equili
 
 			Order makerAfter{*maker};
 			makerAfter.remaining -= quantity;
-			const Amount makerExcess{LockRequirement(*maker) - makerPaid - LockRequirement(makerAfter)};
-			ledger.Unlock(maker->account, LockAsset(maker->side), makerExcess);
+			const Amount makerExcess{LockRequirement(market, *maker) - makerPaid - LockRequirement(market, makerAfter)};
+			ledger.Unlock(maker->account, LockAsset(market, maker->side), makerExcess);
 
 			if (makerAfter.remaining == 0)
 			{
-				events.push_back(OrderDone{.orderId = maker->id, .account = maker->account, .reason = DoneReason::Filled, .filled = maker->quantity, .remaining = 0});
+				events.push_back(OrderDone{.orderId = maker->id, .account = maker->account, .marketId = market.id, .reason = DoneReason::Filled, .filled = maker->quantity, .remaining = 0});
 			}
 			taker.remaining -= quantity;
 			book.FillBest(makerSide, quantity);
@@ -128,31 +211,35 @@ namespace equili
 			DoneReason reason{DoneReason::IocRemainderCancelled};
 			if (taker.remaining == 0) reason = DoneReason::Filled;
 			else if (selfTrade) reason = DoneReason::SelfTradePrevented;
-			events.push_back(OrderDone{.orderId = taker.id, .account = taker.account, .reason = reason, .filled = taker.quantity - taker.remaining, .remaining = taker.remaining});
+			events.push_back(OrderDone{.orderId = taker.id, .account = taker.account, .marketId = market.id, .reason = reason, .filled = taker.quantity - taker.remaining, .remaining = taker.remaining});
 		}
 
-		const Amount keep{rests ? LockRequirement(taker) : 0};
+		const Amount keep{rests ? LockRequirement(market, taker) : 0};
 		ledger.Unlock(taker.account, lockAsset, takerLocked - keep);
 	}
 
 	void MatchingEngine::Cancel(const Address& account, const OrderId id)
 	{
-		const Order* order{book.Find(id)};
-		if (order == nullptr || order->account != account)
+		for (auto& [marketId, market] : markets)
 		{
-			events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
+			const Order* order{market.book.Find(id)};
+			if (order == nullptr || order->account != account) continue;
+
+			const AssetId asset{LockAsset(market.config, order->side)};
+			const Amount lock{LockRequirement(market.config, *order)};
+			events.push_back(OrderDone{.orderId = id, .account = account, .marketId = marketId, .reason = DoneReason::Cancelled, .filled = order->quantity - order->remaining, .remaining = order->remaining});
+			market.book.Cancel(id);
+			ledger.Unlock(account, asset, lock);
 			return;
 		}
-		const AssetId asset{LockAsset(order->side)};
-		const Amount lock{LockRequirement(*order)};
-		events.push_back(OrderDone{.orderId = id, .account = account, .reason = DoneReason::Cancelled, .filled = order->quantity - order->remaining, .remaining = order->remaining});
-		book.Cancel(id);
-		ledger.Unlock(account, asset, lock);
+
+		events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
 	}
 
-	const OrderBook& MatchingEngine::Book() const
+	const OrderBook* MatchingEngine::Book(const MarketId id) const
 	{
-		return book;
+		const auto found{markets.find(id)};
+		return found == markets.end() ? nullptr : &found->second.book;
 	}
 
 	const Ledger& MatchingEngine::Balances() const
@@ -160,30 +247,7 @@ namespace equili
 		return ledger;
 	}
 
-	AssetId MatchingEngine::LockAsset(const Side side) const
-	{
-		return side == Side::Buy ? market.quoteAsset : market.baseAsset;
-	}
-
-	Amount MatchingEngine::LockRequirement(const Order& order) const
-	{
-		return order.side == Side::Buy ? BuyLock(market, order.price, order.remaining, order.maxFeeBps) : BaseAmount(market, order.remaining);
-	}
-
-	Quantity MatchingEngine::FillableQuantity(const Order& taker) const
-	{
-		Quantity fillable{};
-		book.ForEachOrder(Opposite(taker.side), [&](const Order& maker)
-		{
-			if (!Crosses(taker, maker.price) || maker.account == taker.account) return false;
-			fillable += maker.remaining;
-			return fillable < taker.quantity;
-		});
-
-		return fillable;
-	}
-
-	void MatchingEngine::Settle(const Trade& trade)
+	void MatchingEngine::Settle(const MarketConfig& market, const Trade& trade)
 	{
 		const bool takerBuys{trade.takerSide == Side::Buy};
 		const Address& buyer{takerBuys ? trade.takerAccount : trade.makerAccount};
@@ -204,8 +268,13 @@ namespace equili
 		return std::exchange(events, {});
 	}
 
-	void MatchingEngine::Reject(const Address& account, const RejectReason reason)
+	void MatchingEngine::Reject(const NewOrder& request, const RejectReason reason)
 	{
-		events.push_back(OrderRejected{.account = account, .reason = reason});
+		events.push_back(OrderRejected{.account = request.account, .marketId = request.marketId, .reason = reason});
+	}
+
+	void MatchingEngine::AdminReject(const CommandType command, const RejectReason reason)
+	{
+		events.push_back(AdminRejected{.commandType = command, .reason = reason});
 	}
 }

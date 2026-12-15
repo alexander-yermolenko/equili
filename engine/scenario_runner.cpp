@@ -10,19 +10,25 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
 namespace
 {
-	constexpr equili::AssetId eth{1};
-	constexpr equili::AssetId usdc{2};
+	struct AssetInfo
+	{
+		equili::AssetId id{};
+		int decimals{};
+	};
 
-	constexpr equili::MarketConfig ethUsdc // spec 4.4, market 1
+	const std::map<std::string, AssetInfo> assetTable{{"ETH", {1, 18}}, {"USDC", {2, 6}}, {"BTC", {3, 8}}};
+
+	constexpr equili::MarketConfig ethUsdc
 	{
 		.id = 1,
-		.baseAsset = eth,
-		.quoteAsset = usdc,
+		.baseAsset = 1,
+		.quoteAsset = 2,
 		.lotSize = equili::Pow10(14), // 0.0001 ETH
 		.tickSize = equili::Pow10(4), // 0.01 USDC
 		.k = 1,
@@ -34,18 +40,72 @@ namespace
 		.makerFeeBps = 0
 	};
 
-	// ---- numbers: the file writes decimals, the engine counts atoms, ticks and lots ----
-
-	equili::AssetId Asset(const std::string& symbol)
+	constexpr equili::MarketConfig btcUsdc
 	{
-		if (symbol == "ETH") return eth;
-		if (symbol == "USDC") return usdc;
-		throw std::runtime_error{"unknown asset " + symbol};
+		.id = 2,
+		.baseAsset = 3,
+		.quoteAsset = 2,
+		.lotSize = equili::Pow10(4), // 0.0001 BTC
+		.tickSize = equili::Pow10(4), // 0.01 USDC
+		.k = 1,
+		.minQuantity = 1,
+		.maxQuantity = 1'000'000'000,
+		.minPrice = 1,
+		.maxPrice = 1'000'000'000,
+		.takerFeeBps = 10,
+		.makerFeeBps = 0
+	};
+
+	const std::map<std::string, equili::MarketConfig> marketTable{{"ETH/USDC", ethUsdc}, {"BTC/USDC", btcUsdc}};
+
+	const AssetInfo& Asset(const std::string& symbol)
+	{
+		const auto found{assetTable.find(symbol)};
+		if (found == assetTable.end()) throw std::runtime_error{"unknown asset " + symbol};
+		return found->second;
 	}
 
-	int Decimals(const equili::AssetId asset)
+	std::string AssetSymbol(const equili::AssetId id)
 	{
-		return asset == eth ? 18 : 6;
+		for (const auto& [symbol, asset] : assetTable)
+		{
+			if (asset.id == id) return symbol;
+		}
+		return "?";
+	}
+
+	int Decimals(const equili::AssetId id)
+	{
+		for (const auto& [symbol, asset] : assetTable)
+		{
+			if (asset.id == id) return asset.decimals;
+		}
+		throw std::runtime_error{"unknown asset id " + std::to_string(id)};
+	}
+
+	const equili::MarketConfig& Market(const std::string& symbol)
+	{
+		const auto found{marketTable.find(symbol)};
+		if (found == marketTable.end()) throw std::runtime_error{"unknown market " + symbol};
+		return found->second;
+	}
+
+	const equili::MarketConfig& MarketById(const equili::MarketId id)
+	{
+		for (const auto& [symbol, market] : marketTable)
+		{
+			if (market.id == id) return market;
+		}
+		throw std::runtime_error{"unknown market id " + std::to_string(id)};
+	}
+
+	std::string MarketSymbol(const equili::MarketId id)
+	{
+		for (const auto& [symbol, market] : marketTable)
+		{
+			if (market.id == id) return symbol;
+		}
+		return "?";
 	}
 
 	equili::Amount ToAtoms(const std::string& text, const int decimals) // "6.3005" with 6 decimals -> 6300500
@@ -72,28 +132,28 @@ namespace
 		return equili::ToString(atoms / scale) + (fraction.empty() ? "" : "." + fraction);
 	}
 
-	equili::Price ToTicks(const std::string& text)
+	equili::Price ToTicks(const std::string& text, const equili::MarketConfig& market)
 	{
-		const equili::Amount atoms{ToAtoms(text, Decimals(usdc))};
-		if (atoms % ethUsdc.tickSize != 0) throw std::runtime_error{"price " + text + " is off the tick grid"};
-		return static_cast<equili::Price>(atoms / ethUsdc.tickSize);
+		const equili::Amount atoms{ToAtoms(text, Decimals(market.quoteAsset))};
+		if (atoms % market.tickSize != 0) throw std::runtime_error{"price " + text + " is off the tick grid"};
+		return static_cast<equili::Price>(atoms / market.tickSize);
 	}
 
-	equili::Quantity ToLots(const std::string& text)
+	equili::Quantity ToLots(const std::string& text, const equili::MarketConfig& market)
 	{
-		const equili::Amount atoms{ToAtoms(text, Decimals(eth))};
-		if (atoms % ethUsdc.lotSize != 0) throw std::runtime_error{"quantity " + text + " is off the lot grid"};
-		return static_cast<equili::Quantity>(atoms / ethUsdc.lotSize);
+		const equili::Amount atoms{ToAtoms(text, Decimals(market.baseAsset))};
+		if (atoms % market.lotSize != 0) throw std::runtime_error{"quantity " + text + " is off the lot grid"};
+		return static_cast<equili::Quantity>(atoms / market.lotSize);
 	}
 
-	std::string PriceText(const equili::Price ticks)
+	std::string PriceText(const equili::Price ticks, const equili::MarketConfig& market)
 	{
-		return FromAtoms(static_cast<equili::Amount>(ticks) * ethUsdc.tickSize, Decimals(usdc));
+		return FromAtoms(static_cast<equili::Amount>(ticks) * market.tickSize, Decimals(market.quoteAsset));
 	}
 
-	std::string QuantityText(const equili::Quantity lots)
+	std::string QuantityText(const equili::Quantity lots, const equili::MarketConfig& market)
 	{
-		return FromAtoms(static_cast<equili::Amount>(lots) * ethUsdc.lotSize, Decimals(eth));
+		return FromAtoms(static_cast<equili::Amount>(lots) * market.lotSize, Decimals(market.baseAsset));
 	}
 
 	// ---- words ----
@@ -140,17 +200,19 @@ namespace
 		void CheckInvariants();
 		equili::Address Account(const std::string&);
 		equili::OrderId OrderIdOf(const std::string&) const;
+		const equili::MarketConfig& MarketOfOrder(equili::OrderId) const;
 		std::string Describe(const equili::Event&) const;
 
 		std::optional<equili::MatchingEngine> engine{};
-		std::map<std::string, equili::Address> accounts{};       // label -> address, in order of first use
-		std::map<equili::Address, std::string> accountLabels{};  // address -> label, for messages
-		std::map<std::string, equili::OrderId> orders{};         // as=label -> orderId
-		std::map<equili::OrderId, std::string> orderLabels{};    // orderId -> label, for messages
-		std::map<equili::AssetId, equili::Amount> deposited{};   // for the conservation check
-		std::vector<equili::Event> pending{};                    // the last command's events
-		std::size_t next{};                                      // the next event an expect line compares with
-		equili::OrderId lastOrderId{};                           // ids must count up without gaps
+		std::map<std::string, equili::Address> accounts{}; // label -> address, in order of first use
+		std::map<equili::Address, std::string> accountLabels{}; // address -> label, for messages
+		std::map<std::string, equili::OrderId> orders{}; // as=label -> orderId
+		std::map<equili::OrderId, std::string> orderLabels{}; // orderId -> label, for messages
+		std::map<equili::OrderId, equili::MarketId> orderMarkets{}; // which market each order went to
+		std::map<equili::AssetId, equili::Amount> deposited{}; // for the conservation check
+		std::vector<equili::Event> pending{}; // the last command's events
+		std::size_t next{}; // the next event an expect line compares with
+		equili::OrderId lastOrderId{}; // ids must count up without gaps
 		equili::TradeId lastTradeId{};
 	};
 
@@ -200,17 +262,28 @@ namespace
 			equili::Address fee{};
 			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
 			accountLabels[fee] = "FEE";
-			engine.emplace(ethUsdc, fee);
+			engine.emplace(fee);
+			engine->AddAsset(1, "ETH", 18);
+			engine->AddAsset(2, "USDC", 6);
+			engine->AddAsset(3, "BTC", 8);
+			engine->AddMarket(ethUsdc);
+			engine->AddMarket(btcUsdc);
+			engine->SetMarketStatus(ethUsdc.id, equili::MarketStatus::Open);
+			engine->SetMarketStatus(btcUsdc.id, equili::MarketStatus::Open);
+			for (const equili::Event& event : engine->TakeEvents()) // not compared (spec 15.2), but none may fail
+			{
+				if (const auto* rejected{std::get_if<equili::AdminRejected>(&event)}) throw std::runtime_error{std::string{"the engine rejected the fixture: "} + equili::Name(rejected->commandType) + " " + equili::Name(rejected->reason)};
+			}
 			return;
 		}
 		if (!engine) throw std::runtime_error{"the scenario must start with fixture standard"};
 
 		if (statement == "deposit")
 		{
-			const equili::AssetId asset{Asset(Word(words, 2))};
-			const equili::Amount amount{ToAtoms(Word(words, 3), Decimals(asset))};
-			engine->Deposit(Account(words[1]), asset, amount);
-			deposited[asset] += amount;
+			const AssetInfo& asset{Asset(Word(words, 2))};
+			const equili::Amount amount{ToAtoms(Word(words, 3), asset.decimals)};
+			engine->Deposit(Account(words[1]), asset.id, amount);
+			deposited[asset.id] += amount;
 			TakeEvents("");
 		}
 		else if (statement == "order")
@@ -220,6 +293,11 @@ namespace
 		else if (statement == "cancel")
 		{
 			engine->Cancel(Account(Word(words, 1)), OrderIdOf(Word(words, 2)));
+			TakeEvents("");
+		}
+		else if (statement == "halt" || statement == "open")
+		{
+			engine->SetMarketStatus(Market(Word(words, 1)).id, statement == "halt" ? equili::MarketStatus::Halted : equili::MarketStatus::Open);
 			TakeEvents("");
 		}
 		else if (statement == "assert")
@@ -235,13 +313,16 @@ namespace
 	void ScenarioRunner::SendOrder(const std::vector<std::string>& words)
 	{
 		const std::map<std::string, std::string> options{Options(words, 6)};
+		const std::string symbol{options.contains("market") ? options.at("market") : "ETH/USDC"}; // ETH/USDC unless the line says otherwise
+		const equili::MarketConfig& market{Market(symbol)};
 		equili::NewOrder order
 		{
 			.account = Account(Word(words, 1)),
+			.marketId = market.id,
 			.side = Word(words, 2) == "buy" ? equili::Side::Buy : equili::Side::Sell,
-			.price = ToTicks(Word(words, 3)),
-			.quantity = ToLots(Word(words, 4)),
-			.maxFeeBps = ethUsdc.takerFeeBps // spec 15.2: the default is the market's taker fee
+			.price = ToTicks(Word(words, 3), market),
+			.quantity = ToLots(Word(words, 4), market),
+			.maxFeeBps = market.takerFeeBps // spec 15.2: the default is the market's taker fee
 		};
 		if (words[2] != "buy" && words[2] != "sell") throw std::runtime_error{"expected buy or sell, got " + words[2]};
 		const std::string& timeInForce{Word(words, 5)};
@@ -256,10 +337,16 @@ namespace
 		{
 			if (key == "as") label = value;
 			else if (key == "maxfee") order.maxFeeBps = static_cast<equili::Bps>(std::stoi(value));
-			else throw std::runtime_error{"order option " + key + " is not supported yet"};
+			else if (key != "market") throw std::runtime_error{"order option " + key + " is not supported yet"};
 		}
 		engine->Submit(order);
 		TakeEvents(label);
+		for (const equili::Event& event : pending) // the order's own events must name the market it was sent to
+		{
+			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
+			const auto* rejected{std::get_if<equili::OrderRejected>(&event)};
+			if ((accepted != nullptr && accepted->marketId != market.id) || (rejected != nullptr && rejected->marketId != market.id)) throw std::runtime_error{"the engine reported " + Describe(event) + " for the wrong market"};
+		}
 	}
 
 	void ScenarioRunner::TakeEvents(const std::string& label)
@@ -271,6 +358,7 @@ namespace
 			if (const auto* accepted{std::get_if<equili::OrderAccepted>(&event)})
 			{
 				if (accepted->orderId != ++lastOrderId) throw std::runtime_error{"order ids must go 1, 2, 3 and so on, without gaps"};
+				orderMarkets[accepted->orderId] = accepted->marketId;
 				if (!label.empty()) // the order gets its label as soon as it has an id
 				{
 					orders[label] = accepted->orderId;
@@ -280,6 +368,11 @@ namespace
 			else if (const auto* trade{std::get_if<equili::Trade>(&event)})
 			{
 				if (trade->id != ++lastTradeId) throw std::runtime_error{"trade ids must go 1, 2, 3 and so on, without gaps"};
+				if (trade->marketId != MarketOfOrder(trade->makerOrderId).id || trade->marketId != MarketOfOrder(trade->takerOrderId).id) throw std::runtime_error{"a trade must be in the market of both its orders"};
+			}
+			else if (const auto* done{std::get_if<equili::OrderDone>(&event)})
+			{
+				if (done->marketId != MarketOfOrder(done->orderId).id) throw std::runtime_error{"OrderDone must name the market of its order"};
 			}
 		}
 		CheckInvariants();
@@ -295,8 +388,8 @@ namespace
 		if (kind == "deposit")
 		{
 			const auto* deposit{std::get_if<equili::DepositCredited>(&event)};
-			const equili::AssetId asset{Asset(Word(words, 3))};
-			matches = deposit != nullptr && deposit->account == Account(Word(words, 2)) && deposit->asset == asset && deposit->amount == ToAtoms(Word(words, 4), Decimals(asset));
+			const AssetInfo& asset{Asset(Word(words, 3))};
+			matches = deposit != nullptr && deposit->account == Account(Word(words, 2)) && deposit->asset == asset.id && deposit->amount == ToAtoms(Word(words, 4), asset.decimals);
 		}
 		else if (kind == "accepted")
 		{
@@ -312,33 +405,47 @@ namespace
 		{
 			const auto* trade{std::get_if<equili::Trade>(&event)};
 			const std::map<std::string, std::string> options{Options(words, 4)};
-			matches = trade != nullptr && trade->price == ToTicks(Word(words, 2)) && trade->quantity == ToLots(Word(words, 3));
-			for (const auto& [key, value] : options)
+			if (trade != nullptr)
 			{
-				if (!matches) break;
-				if (key == "maker") matches = trade->makerOrderId == OrderIdOf(value);
-				else if (key == "taker") matches = trade->takerOrderId == OrderIdOf(value);
-				else if (key == "maker-fee") matches = trade->makerFee == ToAtoms(value, Decimals(usdc));
-				else if (key == "taker-fee") matches = trade->takerFee == ToAtoms(value, Decimals(usdc));
-				else throw std::runtime_error{"unknown trade field " + key};
+				const equili::MarketConfig& market{MarketById(trade->marketId)};
+				const int feeDecimals{Decimals(market.quoteAsset)};
+				matches = trade->price == ToTicks(Word(words, 2), market) && trade->quantity == ToLots(Word(words, 3), market);
+				for (const auto& [key, value] : options)
+				{
+					if (!matches) break;
+					if (key == "maker") matches = trade->makerOrderId == OrderIdOf(value);
+					else if (key == "taker") matches = trade->takerOrderId == OrderIdOf(value);
+					else if (key == "maker-fee") matches = trade->makerFee == ToAtoms(value, feeDecimals);
+					else if (key == "taker-fee") matches = trade->takerFee == ToAtoms(value, feeDecimals);
+					else throw std::runtime_error{"unknown trade field " + key};
+				}
 			}
 		}
 		else if (kind == "rested")
 		{
 			const auto* rested{std::get_if<equili::OrderRested>(&event)};
-			matches = rested != nullptr && rested->orderId == OrderIdOf(Word(words, 2)) && rested->price == ToTicks(Word(words, 3)) && rested->remaining == ToLots(Word(words, 4));
+			if (rested != nullptr)
+			{
+				const equili::MarketConfig& market{MarketOfOrder(rested->orderId)};
+				matches = rested->orderId == OrderIdOf(Word(words, 2)) && rested->price == ToTicks(Word(words, 3), market) && rested->remaining == ToLots(Word(words, 4), market);
+			}
 		}
 		else if (kind == "done")
 		{
 			const auto* done{std::get_if<equili::OrderDone>(&event)};
 			const std::map<std::string, std::string> options{Options(words, 4)};
 			matches = done != nullptr && done->orderId == OrderIdOf(Word(words, 2)) && equili::Name(done->reason) == Word(words, 3);
-			if (matches && options.contains("filled")) matches = done->filled == ToLots(options.at("filled"));
+			if (matches && options.contains("filled")) matches = done->filled == ToLots(options.at("filled"), MarketById(done->marketId));
 		}
 		else if (kind == "cancel-rejected")
 		{
 			const auto* rejected{std::get_if<equili::CancelRejected>(&event)};
 			matches = rejected != nullptr && rejected->orderId == OrderIdOf(Word(words, 2));
+		}
+		else if (kind == "market-status")
+		{
+			const auto* changed{std::get_if<equili::MarketStatusChanged>(&event)};
+			matches = changed != nullptr && changed->marketId == Market(Word(words, 2)).id && equili::Name(changed->status) == Word(words, 3);
 		}
 		else
 		{
@@ -353,28 +460,29 @@ namespace
 		const std::string& kind{Word(words, 1)};
 		if (kind == "balance")
 		{
-			const equili::AssetId asset{Asset(Word(words, 3))};
+			const AssetInfo& asset{Asset(Word(words, 3))};
 			const std::map<std::string, std::string> options{Options(words, 4)};
-			const equili::Balance balance{engine->Balances().Get(Account(Word(words, 2)), asset)};
-			if (options.contains("available") && balance.available != ToAtoms(options.at("available"), Decimals(asset))) throw std::runtime_error{"available is " + FromAtoms(balance.available, Decimals(asset))};
-			if (options.contains("locked") && balance.locked != ToAtoms(options.at("locked"), Decimals(asset))) throw std::runtime_error{"locked is " + FromAtoms(balance.locked, Decimals(asset))};
+			const equili::Balance balance{engine->Balances().Get(Account(Word(words, 2)), asset.id)};
+			if (options.contains("available") && balance.available != ToAtoms(options.at("available"), asset.decimals)) throw std::runtime_error{"available is " + FromAtoms(balance.available, asset.decimals)};
+			if (options.contains("locked") && balance.locked != ToAtoms(options.at("locked"), asset.decimals)) throw std::runtime_error{"locked is " + FromAtoms(balance.locked, asset.decimals)};
 			return;
 		}
-		if (Word(words, 2) != "ETH/USDC") throw std::runtime_error{"unknown market " + words[2]};
+		const equili::MarketConfig& market{Market(Word(words, 2))};
+		const equili::OrderBook& book{*engine->Book(market.id)};
 		const equili::Side side{Word(words, 3) == "bid" ? equili::Side::Buy : equili::Side::Sell};
 		if (kind == "level")
 		{
-			const equili::Price price{ToTicks(Word(words, 4))};
+			const equili::Price price{ToTicks(Word(words, 4), market)};
 			const std::map<std::string, std::string> options{Options(words, 5)};
-			const equili::Quantity quantity{engine->Book().LevelQuantity(side, price)};
-			const std::size_t count{engine->Book().LevelOrderCount(side, price)};
-			if (options.contains("qty") && quantity != ToLots(options.at("qty"))) throw std::runtime_error{"the level holds " + QuantityText(quantity)};
+			const equili::Quantity quantity{book.LevelQuantity(side, price)};
+			const std::size_t count{book.LevelOrderCount(side, price)};
+			if (options.contains("qty") && quantity != ToLots(options.at("qty"), market)) throw std::runtime_error{"the level holds " + QuantityText(quantity, market)};
 			if (options.contains("orders") && count != std::stoul(options.at("orders"))) throw std::runtime_error{"the level has " + std::to_string(count) + " orders"};
 		}
 		else if (kind == "empty")
 		{
-			const std::optional<equili::Price> best{side == equili::Side::Buy ? engine->Book().BestBid() : engine->Book().BestAsk()};
-			if (best.has_value()) throw std::runtime_error{"the side is not empty: best price " + PriceText(*best)};
+			const std::optional<equili::Price> best{side == equili::Side::Buy ? book.BestBid() : book.BestAsk()};
+			if (best.has_value()) throw std::runtime_error{"the side is not empty: best price " + PriceText(*best, market)};
 		}
 		else
 		{
@@ -389,25 +497,30 @@ namespace
 
 	void ScenarioRunner::CheckInvariants()
 	{
-		for (const equili::AssetId asset : {eth, usdc}) // spec 10.5: no money appears or disappears
+		for (const auto& [symbol, asset] : assetTable) // spec 10.5: no money appears or disappears
 		{
-			if (engine->Balances().Total(asset) != deposited[asset]) throw std::runtime_error{"conservation is broken"};
+			if (engine->Balances().Total(asset.id) != deposited[asset.id]) throw std::runtime_error{"conservation is broken for " + symbol};
 		}
-		std::map<equili::Address, equili::Amount> lockedUsdc{}; // spec 10.2: locks match the resting orders
-		std::map<equili::Address, equili::Amount> lockedEth{};
-		engine->Book().ForEachOrder(equili::Side::Buy, [&](const equili::Order& order)
+		std::map<std::pair<equili::Address, equili::AssetId>, equili::Amount> inOrders{}; // spec 10.2: locks match the resting orders
+		for (const auto& [symbol, market] : marketTable)
 		{
-			lockedUsdc[order.account] += equili::BuyLock(ethUsdc, order.price, order.remaining, order.maxFeeBps);
-			return true;
-		});
-		engine->Book().ForEachOrder(equili::Side::Sell, [&](const equili::Order& order)
-		{
-			lockedEth[order.account] += equili::BaseAmount(ethUsdc, order.remaining);
-			return true;
-		});
+			engine->Book(market.id)->ForEachOrder(equili::Side::Buy, [&](const equili::Order& order)
+			{
+				inOrders[{order.account, market.quoteAsset}] += equili::BuyLock(market, order.price, order.remaining, order.maxFeeBps);
+				return true;
+			});
+			engine->Book(market.id)->ForEachOrder(equili::Side::Sell, [&](const equili::Order& order)
+			{
+				inOrders[{order.account, market.baseAsset}] += equili::BaseAmount(market, order.remaining);
+				return true;
+			});
+		}
 		for (const auto& [address, label] : accountLabels)
 		{
-			if (engine->Balances().Get(address, usdc).locked != lockedUsdc[address] || engine->Balances().Get(address, eth).locked != lockedEth[address]) throw std::runtime_error{"the locks of " + label + " don't match its orders"};
+			for (const auto& [symbol, asset] : assetTable)
+			{
+				if (engine->Balances().Get(address, asset.id).locked != inOrders[{address, asset.id}]) throw std::runtime_error{"the " + symbol + " locks of " + label + " don't match its orders"};
+			}
 		}
 	}
 
@@ -436,18 +549,32 @@ namespace
 		return found == orders.end() ? 0 : found->second; // 0: no order has this id
 	}
 
+	const equili::MarketConfig& ScenarioRunner::MarketOfOrder(const equili::OrderId id) const
+	{
+		const auto found{orderMarkets.find(id)};
+		if (found == orderMarkets.end()) throw std::runtime_error{"order " + std::to_string(id) + " was never accepted"};
+		return MarketById(found->second);
+	}
+
 	std::string ScenarioRunner::Describe(const equili::Event& event) const
 	{
 		const auto account{[&](const equili::Address& address) { return accountLabels.contains(address) ? accountLabels.at(address) : "?"; }};
 		const auto order{[&](const equili::OrderId id) { return orderLabels.contains(id) ? orderLabels.at(id) : "order" + std::to_string(id); }};
-		if (const auto* e{std::get_if<equili::DepositCredited>(&event)}) return "deposit " + account(e->account) + " " + (e->asset == eth ? "ETH " : "USDC ") + FromAtoms(e->amount, Decimals(e->asset));
+		if (const auto* e{std::get_if<equili::DepositCredited>(&event)}) return "deposit " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset));
 		if (const auto* e{std::get_if<equili::OrderAccepted>(&event)}) return "accepted " + order(e->orderId);
 		if (const auto* e{std::get_if<equili::OrderRejected>(&event)}) return std::string{"rejected "} + equili::Name(e->reason);
-		if (const auto* e{std::get_if<equili::Trade>(&event)}) return "trade " + PriceText(e->price) + " " + QuantityText(e->quantity) + " maker=" + order(e->makerOrderId) + " taker=" + order(e->takerOrderId) + " maker-fee=" + FromAtoms(e->makerFee, 6) + " taker-fee=" + FromAtoms(e->takerFee, 6);
-		if (const auto* e{std::get_if<equili::OrderRested>(&event)}) return "rested " + order(e->orderId) + " " + PriceText(e->price) + " " + QuantityText(e->remaining);
-		if (const auto* e{std::get_if<equili::OrderDone>(&event)}) return "done " + order(e->orderId) + " " + equili::Name(e->reason) + " filled=" + QuantityText(e->filled);
+		if (const auto* e{std::get_if<equili::Trade>(&event)})
+		{
+			const equili::MarketConfig& market{MarketById(e->marketId)};
+			const int feeDecimals{Decimals(market.quoteAsset)};
+			return "trade " + PriceText(e->price, market) + " " + QuantityText(e->quantity, market) + " maker=" + order(e->makerOrderId) + " taker=" + order(e->takerOrderId) + " maker-fee=" + FromAtoms(e->makerFee, feeDecimals) + " taker-fee=" + FromAtoms(e->takerFee, feeDecimals);
+		}
+		if (const auto* e{std::get_if<equili::OrderRested>(&event)}) return "rested " + order(e->orderId) + " " + PriceText(e->price, MarketOfOrder(e->orderId)) + " " + QuantityText(e->remaining, MarketOfOrder(e->orderId));
+		if (const auto* e{std::get_if<equili::OrderDone>(&event)}) return "done " + order(e->orderId) + " " + equili::Name(e->reason) + " filled=" + QuantityText(e->filled, MarketById(e->marketId));
 		if (const auto* e{std::get_if<equili::CancelRejected>(&event)}) return "cancel-rejected " + order(e->orderId);
-		return "?";
+		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return "market-status " + MarketSymbol(e->marketId) + " " + equili::Name(e->status);
+		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"admin-rejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
+		return "an event of another kind";
 	}
 }
 

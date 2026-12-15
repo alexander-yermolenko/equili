@@ -6,6 +6,9 @@
 #include "trade.hpp"
 #include "types.hpp"
 
+#include <cstdint>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace equili
@@ -13,6 +16,7 @@ namespace equili
 	struct NewOrder
 	{
 		Address account{};
+		MarketId marketId{};
 		Side side{};
 		TimeInForce timeInForce{};
 		Price price{};
@@ -23,25 +27,33 @@ namespace equili
 	class MatchingEngine
 	{
 	public:
-		MatchingEngine(const MarketConfig&, const Address&);
+		explicit MatchingEngine(const Address&);
 
+		void AddAsset(AssetId, const std::string&, std::uint8_t);
+		void AddMarket(const MarketConfig&);
+		void SetMarketStatus(MarketId, MarketStatus);
 		void Deposit(const Address&, AssetId, Amount);
 		void Submit(const NewOrder&);
 		void Cancel(const Address&, OrderId);
-		const OrderBook& Book() const;
+		const OrderBook* Book(MarketId) const;
 		const Ledger& Balances() const;
 		std::vector<Event> TakeEvents();
 
 	private:
-		AssetId LockAsset(Side) const;
-		Amount LockRequirement(const Order&) const;
-		void Reject(const Address&, RejectReason);
-		Quantity FillableQuantity(const Order&) const;
-		void Settle(const Trade&);
+		struct Market
+		{
+			MarketConfig config{};
+			MarketStatus status{MarketStatus::Halted};
+			OrderBook book{};
+		};
 
-		MarketConfig market{};
+		void Reject(const NewOrder&, RejectReason);
+		void AdminReject(CommandType, RejectReason);
+		void Settle(const MarketConfig&, const Trade&);
+
 		Address feeAccount{};
-		OrderBook book{};
+		std::map<AssetId, Asset> assets{};
+		std::map<MarketId, Market> markets{};
 		Ledger ledger{};
 		OrderId nextOrderId{1};
 		TradeId nextTradeId{1};

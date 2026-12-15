@@ -1,19 +1,8 @@
 #include "ledger.hpp"
-
-#include <cstdlib>
-#include <iostream>
+#include "fatal.hpp"
 
 namespace equili
 {
-	namespace
-	{
-		[[noreturn]] void Fatal(const char* message)
-		{
-			std::cerr << "FATAL: " << message << '\n';
-			std::abort();
-		}
-	}
-
 	void Ledger::Credit(const Address& account, const AssetId asset, const Amount amount)
 	{
 		accounts[account][asset].available += amount;

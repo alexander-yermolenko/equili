@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <string>
 
 namespace equili
 {
@@ -33,7 +34,10 @@ namespace equili
 
 	enum class RejectReason : std::uint8_t
 	{
+		UnknownMarket,
+		MarketHalted,
 		UnknownAccount,
+		UnknownAsset,
 		InvalidPrice,
 		InvalidQuantity,
 		FeeLimitTooLow,
@@ -41,7 +45,11 @@ namespace equili
 		InsufficientBalance,
 		PostOnlyWouldTake,
 		FokNotFillable,
-		UnknownOrder
+		UnknownOrder,
+		DuplicateAsset,
+		InvalidAsset,
+		DuplicateMarket,
+		InvalidMarket
 	};
 
 	enum class DoneReason : std::uint8_t
@@ -50,6 +58,26 @@ namespace equili
 		Cancelled,
 		IocRemainderCancelled,
 		SelfTradePrevented
+	};
+
+	enum class MarketStatus : std::uint8_t
+	{
+		Open,
+		Halted
+	};
+
+	enum class CommandType : std::uint8_t
+	{
+		AddAsset,
+		AddMarket,
+		SetMarketStatus
+	};
+
+	struct Asset
+	{
+		AssetId id{};
+		std::string symbol{};
+		std::uint8_t decimals{};
 	};
 
 	struct MarketConfig
