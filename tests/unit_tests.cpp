@@ -1,0 +1,239 @@
+#include "matching_engine.hpp"
+#include "units.hpp"
+
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <functional>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+namespace
+{
+	int checks{};
+	int failures{};
+
+	void Check(const bool passed, const std::string& what)
+	{
+		++checks;
+		if (passed) return;
+		++failures;
+		std::cout << "FAIL: " << what << '\n';
+	}
+
+	equili::Address AddressOf(const std::uint8_t number) // 0x00...01, 0x00...02 and so on, like the scenario runner
+	{
+		equili::Address address{};
+		address[19] = number;
+		return address;
+	}
+
+	equili::Address FeeAccount()
+	{
+		equili::Address address{};
+		address.fill(0xFF);
+		return address;
+	}
+
+	constexpr equili::MarketConfig ethUsdc // the standard ETH/USDC market (spec 4.4)
+	{
+		.id = 1,
+		.baseAsset = 1,
+		.quoteAsset = 2,
+		.lotSize = equili::Pow10(14),
+		.tickSize = equili::Pow10(4),
+		.k = 1,
+		.minQuantity = 1,
+		.maxQuantity = 1'000'000'000,
+		.minPrice = 1,
+		.maxPrice = 1'000'000'000,
+		.takerFeeBps = 10,
+		.makerFeeBps = 0
+	};
+
+	std::string Text(const std::optional<equili::Amount>& k)
+	{
+		return k.has_value() ? equili::ToString(*k) : "nothing";
+	}
+
+	std::string Describe(const std::vector<equili::Event>& events) // the events of one command, as short text
+	{
+		if (events.size() != 1) return std::to_string(events.size()) + " events";
+		const equili::Event& event{events.front()};
+		if (const auto* e{std::get_if<equili::AssetAdded>(&event)}) return "AssetAdded " + e->symbol;
+		if (const auto* e{std::get_if<equili::MarketAdded>(&event)}) return "MarketAdded k=" + equili::ToString(e->market.k);
+		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return std::string{"MarketStatusChanged "} + equili::Name(e->status);
+		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"AdminRejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::OrderRejected>(&event)}) return std::string{"OrderRejected "} + equili::Name(e->reason);
+		return "another event";
+	}
+
+	void Expect(equili::MatchingEngine& engine, const std::string& expected, const std::string& what)
+	{
+		const std::string actual{Describe(engine.TakeEvents())};
+		Check(actual == expected, what + ": expected " + expected + ", got " + actual);
+	}
+
+	void ExpectFatal(const std::function<void()>& action, const std::string& what) // spec 14: the engine must stop
+	{
+		std::cout.flush(); // the child gets a copy of everything still in the buffer, and would print it a second time
+		const pid_t child{fork()}; // a copy of this process runs the action, so this one survives to check how it ended
+		if (child == 0)
+		{
+			if (std::freopen("/dev/null", "w", stderr) == nullptr) std::_Exit(2); // keep the expected FATAL line out of the output
+			action();
+			std::_Exit(0); // the engine carried on: that's the bug this check is looking for
+		}
+		int status{};
+		waitpid(child, &status, 0);
+		Check(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, what + ": the engine should have stopped with Fatal");
+	}
+
+	void TestUnitFactor()
+	{
+		const auto check{[](const std::optional<equili::Amount> actual, const std::optional<equili::Amount> expected, const std::string& what)
+		{
+			Check(actual == expected, "UnitFactor, " + what + ": expected " + Text(expected) + ", got " + Text(actual));
+		}};
+		using equili::Pow10;
+		using equili::UnitFactor;
+
+		check(UnitFactor(Pow10(14), Pow10(4), 18), 1, "ETH/USDC");
+		check(UnitFactor(Pow10(4), Pow10(4), 8), 1, "BTC/USDC");
+		check(UnitFactor(Pow10(26), Pow10(4), 18), Pow10(12), "the largest k allowed");
+		check(UnitFactor(Pow10(27), Pow10(4), 18), std::nullopt, "k above 10^12");
+		check(UnitFactor(Pow10(13), Pow10(4), 18), std::nullopt, "k = 0.1 is not whole");
+		check(UnitFactor(0, Pow10(4), 18), std::nullopt, "lot 0");
+		check(UnitFactor(Pow10(14), 0, 18), std::nullopt, "tick 0");
+		check(UnitFactor(Pow10(30), Pow10(10), 36), Pow10(4), "36 decimals, where lot x tick = 10^40 doesn't fit in 128 bits");
+		check(UnitFactor((equili::Amount{1} << 127) + 1, 2, 0), std::nullopt, "a lot of 2^127 + 1, where lot x tick wraps around to 2");
+	}
+
+	void TestAddAsset()
+	{
+		equili::MatchingEngine engine{FeeAccount()};
+		engine.AddAsset(1, "ETH", 18);
+		Expect(engine, "AssetAdded ETH", "a valid asset");
+		engine.AddAsset(1, "WETH", 18);
+		Expect(engine, "AdminRejected AddAsset DuplicateAsset", "an id that is taken");
+		engine.AddAsset(0, "ZERO", 6);
+		Expect(engine, "AdminRejected AddAsset InvalidAsset", "id 0");
+		engine.AddAsset(2, "", 6);
+		Expect(engine, "AdminRejected AddAsset InvalidAsset", "an empty symbol");
+		engine.AddAsset(2, "ABCDEFGHIJKLMNOPQ", 6);
+		Expect(engine, "AdminRejected AddAsset InvalidAsset", "a symbol of 17 characters");
+		engine.AddAsset(2, "US$", 6);
+		Expect(engine, "AdminRejected AddAsset InvalidAsset", "a symbol with $");
+		engine.AddAsset(2, "BIG", 37);
+		Expect(engine, "AdminRejected AddAsset InvalidAsset", "37 decimals");
+		engine.AddAsset(2, "ABCDEFGHIJKLMNOP", 36);
+		Expect(engine, "AssetAdded ABCDEFGHIJKLMNOP", "16 characters and 36 decimals, the largest allowed");
+		engine.AddAsset(3, "a.b-c_9", 0);
+		Expect(engine, "AssetAdded a.b-c_9", "every kind of character a symbol may have");
+	}
+
+	void TestAddMarket()
+	{
+		equili::MatchingEngine engine{FeeAccount()};
+		engine.AddAsset(1, "ETH", 18);
+		engine.AddAsset(2, "USDC", 6);
+		engine.TakeEvents();
+
+		const auto add{[&](const auto change, const std::string& expected, const std::string& what)
+		{
+			equili::MarketConfig config{ethUsdc};
+			change(config);
+			engine.AddMarket(config);
+			Expect(engine, expected, what);
+		}};
+		const std::string unknownAsset{"AdminRejected AddMarket UnknownAsset"};
+		const std::string invalid{"AdminRejected AddMarket InvalidMarket"};
+
+		add([](equili::MarketConfig& c) { c.baseAsset = 9; }, unknownAsset, "an unknown base asset");
+		add([](equili::MarketConfig& c) { c.quoteAsset = 9; }, unknownAsset, "an unknown quote asset");
+		add([](equili::MarketConfig& c) { c.id = 0; }, invalid, "id 0");
+		add([](equili::MarketConfig& c) { c.quoteAsset = 1; }, invalid, "the same asset on both sides");
+		add([](equili::MarketConfig& c) { c.lotSize = 0; }, invalid, "lot 0");
+		add([](equili::MarketConfig& c) { c.tickSize = 0; }, invalid, "tick 0");
+		add([](equili::MarketConfig& c) { c.lotSize = equili::Pow10(13); }, invalid, "k = 0.1");
+		add([](equili::MarketConfig& c) { c.minQuantity = 0; }, invalid, "minQuantity 0");
+		add([](equili::MarketConfig& c) { c.minQuantity = 5; c.maxQuantity = 4; }, invalid, "minQuantity above maxQuantity");
+		add([](equili::MarketConfig& c) { c.minPrice = -1; }, invalid, "a negative minPrice");
+		add([](equili::MarketConfig& c) { c.maxPrice = 1'000'000'001; }, invalid, "maxPrice x maxQuantity above 10^18");
+		add([](equili::MarketConfig& c) { c.takerFeeBps = 1'001; }, invalid, "a taker fee above 1000 bps");
+		add([](equili::MarketConfig& c) { c.makerFeeBps = 1'001; }, invalid, "a maker fee above 1000 bps");
+		Check(engine.Book(1) == nullptr, "a rejected market must not exist");
+
+		add([](equili::MarketConfig& c) { c.k = 999; }, "MarketAdded k=1", "the engine works out k itself");
+		Check(engine.Book(1) != nullptr, "an added market has a book");
+		add([](equili::MarketConfig&) {}, "AdminRejected AddMarket DuplicateMarket", "an id that is taken");
+		add([](equili::MarketConfig& c) { c.baseAsset = 9; }, "AdminRejected AddMarket DuplicateMarket", "DuplicateMarket comes before UnknownAsset");
+		add([](equili::MarketConfig& c) { c.id = 2; c.takerFeeBps = 1'000; c.makerFeeBps = 1'000; }, "MarketAdded k=1", "fees of exactly 1000 bps");
+	}
+
+	void TestMarketStatus()
+	{
+		equili::MatchingEngine engine{FeeAccount()};
+		engine.AddAsset(1, "ETH", 18);
+		engine.AddAsset(2, "USDC", 6);
+		engine.AddMarket(ethUsdc);
+		engine.Deposit(AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
+		engine.TakeEvents();
+
+		equili::NewOrder order{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10}; // 1 ETH at 3000.00
+		engine.Submit(order);
+		Expect(engine, "OrderRejected MarketHalted", "a new market starts halted");
+
+		equili::NewOrder stranger{order};
+		stranger.account = AddressOf(2); // has never deposited
+		engine.Submit(stranger);
+		Expect(engine, "OrderRejected MarketHalted", "MarketHalted comes before UnknownAccount");
+		stranger.marketId = 7;
+		engine.Submit(stranger);
+		Expect(engine, "OrderRejected UnknownMarket", "UnknownMarket comes first");
+
+		engine.SetMarketStatus(7, equili::MarketStatus::Open);
+		Expect(engine, "AdminRejected SetMarketStatus UnknownMarket", "opening a market that doesn't exist");
+		engine.SetMarketStatus(1, equili::MarketStatus::Open);
+		Expect(engine, "MarketStatusChanged Open", "opening the market");
+
+		stranger.marketId = 1;
+		engine.Submit(stranger);
+		Expect(engine, "OrderRejected UnknownAccount", "once the market is open, the account is checked");
+		engine.Submit(order);
+		const std::vector<equili::Event> events{engine.TakeEvents()};
+		Check(events.size() == 2 && std::holds_alternative<equili::OrderAccepted>(events[0]) && std::holds_alternative<equili::OrderRested>(events[1]), "the open market takes the order");
+	}
+
+	void TestFatalDeposits()
+	{
+		const auto engineWithUsdc{[]
+		{
+			equili::MatchingEngine engine{FeeAccount()};
+			engine.AddAsset(2, "USDC", 6);
+			return engine;
+		}};
+		ExpectFatal([&] { engineWithUsdc().Deposit(AddressOf(1), 9, 1); }, "a deposit of an asset that isn't listed");
+		ExpectFatal([&] { engineWithUsdc().Deposit(AddressOf(1), 2, 0); }, "a deposit of 0");
+	}
+}
+
+int main()
+{
+	TestUnitFactor();
+	TestAddAsset();
+	TestAddMarket();
+	TestMarketStatus();
+	TestFatalDeposits();
+
+	if (failures == 0) std::cout << "all " << checks << " checks passed\n";
+	else std::cout << failures << " of " << checks << " checks failed\n";
+	return failures == 0 ? 0 : 1;
+}

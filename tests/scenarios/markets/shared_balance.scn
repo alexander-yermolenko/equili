@@ -1,0 +1,46 @@
+scenario "One USDC balance pays for bids on both markets"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B BTC 1
+expect  deposit B BTC 1
+deposit C ETH 1
+expect  deposit C ETH 1
+
+# order ids count across markets: a1 is order 1 on ETH/USDC, a2 is order 2 on BTC/USDC
+order   A buy 3000.00 1.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+
+order   A buy 60000.00 0.1 gtc market=BTC/USDC as=a2
+expect  accepted a2
+expect  rested a2 60000.00 0.1
+
+assert  balance A USDC available=991 locked=9009
+
+# both bids lock from the same 10000 USDC, so a third one doesn't fit
+order   A buy 3000.00 1.0 gtc as=a3
+expect  rejected a3 InsufficientBalance
+
+order   B sell 60000.00 0.1 ioc market=BTC/USDC as=b1
+expect  accepted b1
+expect  trade 60000.00 0.1 maker=a2 taker=b1 maker-fee=0 taker-fee=6
+expect  done a2 Filled filled=0.1
+expect  done b1 Filled filled=0.1
+
+order   C sell 3000.00 0.5 ioc as=c1
+expect  accepted c1
+expect  trade 3000.00 0.5 maker=a1 taker=c1 maker-fee=0 taker-fee=1.5
+expect  done c1 Filled filled=0.5
+
+assert  balance A USDC available=998.5 locked=1501.5
+assert  balance A BTC available=0.1 locked=0
+assert  balance A ETH available=0.5 locked=0
+assert  balance B USDC available=5994 locked=0
+assert  balance B BTC available=0.9 locked=0
+assert  balance C USDC available=1498.5 locked=0
+assert  balance C ETH available=0.5 locked=0
+assert  balance FEE USDC available=7.5 locked=0
+assert  empty BTC/USDC bid
+assert  level ETH/USDC bid 3000.00 qty=0.5 orders=1

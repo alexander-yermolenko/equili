@@ -1,0 +1,63 @@
+scenario "A halted market takes no new orders, keeps its book, and still lets owners cancel"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B ETH 1
+expect  deposit B ETH 1
+deposit C BTC 1
+expect  deposit C BTC 1
+
+order   A buy 3000.00 1.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+
+order   A buy 2900.00 1.0 gtc as=a2
+expect  accepted a2
+expect  rested a2 2900.00 1.0
+
+order   C sell 60000.00 0.1 gtc market=BTC/USDC as=c1
+expect  accepted c1
+expect  rested c1 60000.00 0.1
+
+halt    ETH/USDC
+expect  market-status ETH/USDC Halted
+
+# no new orders, not even one that would trade straight away
+order   B sell 3000.00 0.5 ioc as=b1
+expect  rejected b1 MarketHalted
+
+# the other market keeps trading
+order   A buy 60000.00 0.01 ioc market=BTC/USDC as=a3
+expect  accepted a3
+expect  trade 60000.00 0.01 maker=c1 taker=a3 maker-fee=0 taker-fee=0.6
+expect  done a3 Filled filled=0.01
+
+# the halted book keeps its orders, and their owners can still cancel them
+assert  level ETH/USDC bid 3000.00 qty=1.0 orders=1
+assert  level ETH/USDC bid 2900.00 qty=1.0 orders=1
+
+cancel  A a2
+expect  done a2 Cancelled filled=0
+
+assert  empty ETH/USDC ask
+assert  level ETH/USDC bid 2900.00 qty=0 orders=0
+assert  balance A USDC available=6396.4 locked=3003
+
+# once it's open again, trading picks up with the orders that waited
+open    ETH/USDC
+expect  market-status ETH/USDC Open
+
+order   B sell 3000.00 0.5 ioc as=b2
+expect  accepted b2
+expect  trade 3000.00 0.5 maker=a1 taker=b2 maker-fee=0 taker-fee=1.5
+expect  done b2 Filled filled=0.5
+
+assert  balance A USDC available=6397.9 locked=1501.5
+assert  balance A ETH available=0.5 locked=0
+assert  balance A BTC available=0.01 locked=0
+assert  balance B USDC available=1498.5 locked=0
+assert  balance C USDC available=600 locked=0
+assert  balance C BTC available=0.9 locked=0.09
+assert  balance FEE USDC available=2.1 locked=0
+assert  level ETH/USDC bid 3000.00 qty=0.5 orders=1

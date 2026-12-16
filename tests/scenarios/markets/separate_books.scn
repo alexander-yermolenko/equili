@@ -1,0 +1,36 @@
+scenario "Each market has its own book, and cancels find orders in any of them"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B BTC 1
+expect  deposit B BTC 1
+
+# the same price on two markets: the orders must not trade with each other
+order   A buy 3000.00 1.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+
+order   B sell 3000.00 0.1 gtc market=BTC/USDC as=b1
+expect  accepted b1
+expect  rested b1 3000.00 0.1
+
+assert  level ETH/USDC bid 3000.00 qty=1.0 orders=1
+assert  empty ETH/USDC ask
+assert  level BTC/USDC ask 3000.00 qty=0.1 orders=1
+assert  empty BTC/USDC bid
+
+# a cancel only works for the owner, whichever market the order is in
+cancel  A b1
+expect  cancel-rejected b1
+
+cancel  B b1
+expect  done b1 Cancelled filled=0
+
+cancel  A a1
+expect  done a1 Cancelled filled=0
+
+assert  empty BTC/USDC ask
+assert  empty ETH/USDC bid
+assert  balance A USDC available=10000 locked=0
+assert  balance B BTC available=1 locked=0

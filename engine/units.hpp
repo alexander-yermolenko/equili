@@ -2,6 +2,7 @@
 
 #include "types.hpp"
 
+#include <numeric>
 #include <optional>
 #include <string>
 
@@ -16,12 +17,16 @@ namespace equili
 
 	constexpr std::optional<Amount> UnitFactor(const Amount lotSize, const Amount tickSize, const int baseDecimals)
 	{
-		const Amount fullSize{lotSize * tickSize};
+		if (lotSize == 0 || tickSize == 0) return std::nullopt;
 		const Amount scale{Pow10(baseDecimals)};
-		const Amount k{fullSize / scale};
-		if (fullSize % scale) return std::nullopt;
-		if (k < 1 || k > Pow10(12)) return std::nullopt;
-		else return k;
+		const Amount shared{std::gcd(lotSize, scale)};
+		const Amount rest{scale / shared};
+		if (tickSize % rest != 0) return std::nullopt;
+
+		const Amount lotPart{lotSize / shared};
+		const Amount tickPart{tickSize / rest};
+		if (lotPart > Pow10(12) || tickPart > Pow10(12) / lotPart) return std::nullopt;
+		return lotPart * tickPart;
 	}
 
 	constexpr Amount Notional(const MarketConfig& market, const Price price, const Quantity quantity)

@@ -29,7 +29,11 @@ target_include_directories(equili_engine PUBLIC engine)
 add_executable(run_scenarios engine/scenario_runner.cpp)
 target_link_libraries(run_scenarios PRIVATE equili_engine)
 
+add_executable(unit_tests tests/unit_tests.cpp)
+target_link_libraries(unit_tests PRIVATE equili_engine)
+
 enable_testing()
+add_test(NAME unit_tests COMMAND unit_tests)
 
 file(GLOB_RECURSE scenario_files CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/scenarios/*.scn)
 foreach(scenario IN LISTS scenario_files)
