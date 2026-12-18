@@ -13,5 +13,6 @@ namespace equili
 		Quantity quantity{};
 		Quantity remaining{};
 		Bps maxFeeBps{};
+		Time expiresAt{};
 	};
 }

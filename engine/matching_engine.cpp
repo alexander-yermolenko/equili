@@ -62,8 +62,9 @@ namespace equili
 		}
 	}
 
-	MatchingEngine::MatchingEngine(const Address& feeAddress) : feeAccount{feeAddress}
+	MatchingEngine::MatchingEngine(const EngineConfig& engineConfig) : config{engineConfig}
 	{
+		if (config.expiryMarginMs < 0 || config.maxOrderLifetimeMs < 1) Fatal("Init needs expiryMarginMs >= 0 and maxOrderLifetimeMs >= 1");
 	}
 
 	void MatchingEngine::AddAsset(const AssetId id, const std::string& symbol, const std::uint8_t decimals)
@@ -103,6 +104,12 @@ namespace equili
 		events.push_back(MarketStatusChanged{.marketId = id, .status = status});
 	}
 
+	void MatchingEngine::AdvanceTime(const Time timestamp)
+	{
+		if (timestamp < now) Fatal("time can't go backwards");
+		now = timestamp;
+	}
+
 	void MatchingEngine::Deposit(const Address & account, const AssetId asset, const Amount amount)
 	{
 		if (!assets.contains(asset) || amount == 0) Fatal("a deposit must be of a listed asset and more than 0");
@@ -125,7 +132,8 @@ namespace equili
 			.price = request.price,
 			.quantity = request.quantity,
 			.remaining = request.quantity,
-			.maxFeeBps = request.maxFeeBps
+			.maxFeeBps = request.maxFeeBps,
+			.expiresAt = request.expiresAt
 		};
 		const Side makerSide{Opposite(taker.side)};
 		const AssetId lockAsset{LockAsset(market, taker.side)};
@@ -135,6 +143,8 @@ namespace equili
 		if (taker.quantity < market.minQuantity || taker.quantity > market.maxQuantity) return Reject(request, RejectReason::InvalidQuantity);
 		if (taker.maxFeeBps < market.takerFeeBps) return Reject(request, RejectReason::FeeLimitTooLow);
 		if (taker.maxFeeBps > maxAllowedFeeBps) return Reject(request, RejectReason::FeeLimitTooHigh);
+		if (taker.expiresAt <= now || taker.expiresAt - now <= config.expiryMarginMs) return Reject(request, RejectReason::Expired);
+		if (taker.expiresAt - now > config.maxOrderLifetimeMs) return Reject(request, RejectReason::ExpiryTooFar);
 		const Amount lock{LockRequirement(market, taker)};
 		if (ledger.Get(taker.account, lockAsset).available < lock) return Reject(request, RejectReason::InsufficientBalance);
 		if (request.timeInForce == TimeInForce::PostOnly)
@@ -145,7 +155,7 @@ namespace equili
 		if (request.timeInForce == TimeInForce::Fok && FillableQuantity(book, taker) < taker.quantity) return Reject(request, RejectReason::FokNotFillable);
 
 		taker.id = nextOrderId++;
-		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps});
+		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps, .expiresAt = taker.expiresAt});
 		ledger.Lock(taker.account, lockAsset, lock);
 		Amount takerLocked{lock};
 
@@ -260,7 +270,7 @@ namespace equili
 		ledger.Credit(buyer, market.baseAsset, base);
 		ledger.SpendLocked(seller, market.baseAsset, base);
 		ledger.Credit(seller, market.quoteAsset, trade.quoteAmount - sellerFee);
-		ledger.Credit(feeAccount, market.quoteAsset, trade.makerFee + trade.takerFee);
+		ledger.Credit(config.feeAccount, market.quoteAsset, trade.makerFee + trade.takerFee);
 	}
 
 	std::vector<Event> MatchingEngine::TakeEvents()

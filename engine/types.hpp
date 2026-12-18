@@ -42,6 +42,8 @@ namespace equili
 		InvalidQuantity,
 		FeeLimitTooLow,
 		FeeLimitTooHigh,
+		Expired,
+		ExpiryTooFar,
 		InsufficientBalance,
 		PostOnlyWouldTake,
 		FokNotFillable,

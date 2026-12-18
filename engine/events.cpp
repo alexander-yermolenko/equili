@@ -15,6 +15,8 @@ namespace equili
 			case RejectReason::InvalidQuantity: return "InvalidQuantity";
 			case RejectReason::FeeLimitTooLow: return "FeeLimitTooLow";
 			case RejectReason::FeeLimitTooHigh: return "FeeLimitTooHigh";
+			case RejectReason::Expired: return "Expired";
+			case RejectReason::ExpiryTooFar: return "ExpiryTooFar";
 			case RejectReason::InsufficientBalance: return "InsufficientBalance";
 			case RejectReason::PostOnlyWouldTake: return "PostOnlyWouldTake";
 			case RejectReason::FokNotFillable: return "FokNotFillable";

@@ -50,6 +50,7 @@ namespace equili
 		Price price{};
 		Quantity quantity{};
 		Bps maxFeeBps{};
+		Time expiresAt{};
 	};
 
 	struct OrderRejected

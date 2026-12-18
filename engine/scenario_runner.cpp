@@ -179,6 +179,14 @@ namespace
 		return options;
 	}
 
+	equili::Time ToTime(const std::string& text) // milliseconds, like "60000"
+	{
+		std::size_t used{};
+		const long long value{std::stoll(text, &used)};
+		if (used != text.size()) throw std::runtime_error{"bad time " + text};
+		return static_cast<equili::Time>(value);
+	}
+
 	const std::string& Word(const std::vector<std::string>& words, const std::size_t index)
 	{
 		if (index >= words.size()) throw std::runtime_error{"the line is too short"};
@@ -214,6 +222,7 @@ namespace
 		std::size_t next{}; // the next event an expect line compares with
 		equili::OrderId lastOrderId{}; // ids must count up without gaps
 		equili::TradeId lastTradeId{};
+		equili::Time now{}; // the time of the next command; it starts at 0 (spec 15.1)
 	};
 
 	void ScenarioRunner::Run(const std::string& path)
@@ -262,7 +271,7 @@ namespace
 			equili::Address fee{};
 			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
 			accountLabels[fee] = "FEE";
-			engine.emplace(fee);
+			engine.emplace(equili::EngineConfig{.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000}); // spec 4.4
 			engine->AddAsset(1, "ETH", 18);
 			engine->AddAsset(2, "USDC", 6);
 			engine->AddAsset(3, "BTC", 8);
@@ -277,8 +286,31 @@ namespace
 			return;
 		}
 		if (!engine) throw std::runtime_error{"the scenario must start with fixture standard"};
+		if (statement == "assert")
+		{
+			Assert(words);
+			return;
+		}
+		if (statement == "time") // sets the time for the commands that follow, and sends nothing
+		{
+			const equili::Time time{ToTime(Word(words, 1))};
+			if (time < now) throw std::runtime_error{"time can't go backwards"};
+			now = time;
+			return;
+		}
+		if (statement == "advance")
+		{
+			const equili::Time step{ToTime(Word(words, 1))};
+			if (step < 0) throw std::runtime_error{"advance can't go backwards"};
+			now += step;
+		}
 
-		if (statement == "deposit")
+		engine->AdvanceTime(now); // every command first moves the engine's clock to the current time (spec 7)
+		if (statement == "advance")
+		{
+			TakeEvents(""); // TimeAdvance: moving the clock is all it does
+		}
+		else if (statement == "deposit")
 		{
 			const AssetInfo& asset{Asset(Word(words, 2))};
 			const equili::Amount amount{ToAtoms(Word(words, 3), asset.decimals)};
@@ -300,10 +332,6 @@ namespace
 			engine->SetMarketStatus(Market(Word(words, 1)).id, statement == "halt" ? equili::MarketStatus::Halted : equili::MarketStatus::Open);
 			TakeEvents("");
 		}
-		else if (statement == "assert")
-		{
-			Assert(words);
-		}
 		else
 		{
 			throw std::runtime_error{"unknown or not yet supported statement: " + statement};
@@ -322,7 +350,8 @@ namespace
 			.side = Word(words, 2) == "buy" ? equili::Side::Buy : equili::Side::Sell,
 			.price = ToTicks(Word(words, 3), market),
 			.quantity = ToLots(Word(words, 4), market),
-			.maxFeeBps = market.takerFeeBps // spec 15.2: the default is the market's taker fee
+			.maxFeeBps = market.takerFeeBps, // spec 15.2: the default is the market's taker fee
+			.expiresAt = now + 86'400'000 // and one day from now
 		};
 		if (words[2] != "buy" && words[2] != "sell") throw std::runtime_error{"expected buy or sell, got " + words[2]};
 		const std::string& timeInForce{Word(words, 5)};
@@ -337,15 +366,17 @@ namespace
 		{
 			if (key == "as") label = value;
 			else if (key == "maxfee") order.maxFeeBps = static_cast<equili::Bps>(std::stoi(value));
+			else if (key == "expires") order.expiresAt = now + ToTime(value);
 			else if (key != "market") throw std::runtime_error{"order option " + key + " is not supported yet"};
 		}
 		engine->Submit(order);
 		TakeEvents(label);
-		for (const equili::Event& event : pending) // the order's own events must name the market it was sent to
+		for (const equili::Event& event : pending) // the order's own events must carry what was sent
 		{
 			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
 			const auto* rejected{std::get_if<equili::OrderRejected>(&event)};
-			if ((accepted != nullptr && accepted->marketId != market.id) || (rejected != nullptr && rejected->marketId != market.id)) throw std::runtime_error{"the engine reported " + Describe(event) + " for the wrong market"};
+			if (accepted != nullptr && (accepted->marketId != market.id || accepted->expiresAt != order.expiresAt)) throw std::runtime_error{"OrderAccepted must carry the order's market and expiry"};
+			if (rejected != nullptr && rejected->marketId != market.id) throw std::runtime_error{"OrderRejected must carry the order's market"};
 		}
 	}
 

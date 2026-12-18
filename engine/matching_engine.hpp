@@ -13,6 +13,13 @@
 
 namespace equili
 {
+	struct EngineConfig
+	{
+		Address feeAccount{};
+		Time expiryMarginMs{};
+		Time maxOrderLifetimeMs{};
+	};
+
 	struct NewOrder
 	{
 		Address account{};
@@ -22,16 +29,18 @@ namespace equili
 		Price price{};
 		Quantity quantity{};
 		Bps maxFeeBps{};
+		Time expiresAt{};
 	};
 
 	class MatchingEngine
 	{
 	public:
-		explicit MatchingEngine(const Address&);
+		explicit MatchingEngine(const EngineConfig&);
 
 		void AddAsset(AssetId, const std::string&, std::uint8_t);
 		void AddMarket(const MarketConfig&);
 		void SetMarketStatus(MarketId, MarketStatus);
+		void AdvanceTime(Time);
 		void Deposit(const Address&, AssetId, Amount);
 		void Submit(const NewOrder&);
 		void Cancel(const Address&, OrderId);
@@ -51,7 +60,8 @@ namespace equili
 		void AdminReject(CommandType, RejectReason);
 		void Settle(const MarketConfig&, const Trade&);
 
-		Address feeAccount{};
+		EngineConfig config{};
+		Time now{};
 		std::map<AssetId, Asset> assets{};
 		std::map<MarketId, Market> markets{};
 		Ledger ledger{};

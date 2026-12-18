@@ -1,0 +1,32 @@
+scenario "An order must outlive the expiry margin and stay within the lifetime limit"
+fixture standard # expiryMarginMs 60000, maxOrderLifetimeMs 2592000000 (30 days)
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+
+time    1000
+
+# the effective expiry, expiresAt - 60000, must be after now
+order   A buy 3000.00 1.0 gtc expires=60000 as=a1 # expiresAt 61000: effective expiry 1000 is not after now
+expect  rejected a1 Expired
+
+order   A buy 3000.00 1.0 gtc expires=60001 as=a2 # effective expiry 1001
+expect  accepted a2
+expect  rested a2 3000.00 1.0
+
+# expiresAt - now may be at most 30 days
+order   A buy 2900.00 1.0 gtc expires=2592000001 as=a3
+expect  rejected a3 ExpiryTooFar
+
+order   A buy 2900.00 1.0 gtc expires=2592000000 as=a4
+expect  accepted a4
+expect  rested a4 2900.00 1.0
+
+# the checks come in spec order: fee limits first, then expiry, then the balance
+order   A buy 3000.00 1.0 ioc expires=0 maxfee=5 as=a5
+expect  rejected a5 FeeLimitTooLow
+
+order   A buy 3000.00 100.0 ioc expires=0 as=a6 # also far more than A can pay for
+expect  rejected a6 Expired
+
+assert  balance A USDC available=4094.1 locked=5905.9

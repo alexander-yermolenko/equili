@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <variant>
@@ -35,11 +36,11 @@ namespace
 		return address;
 	}
 
-	equili::Address FeeAccount()
+	equili::EngineConfig StandardConfig() // the Init of the standard fixture (spec 4.4)
 	{
-		equili::Address address{};
-		address.fill(0xFF);
-		return address;
+		equili::Address fee{};
+		fee.fill(0xFF);
+		return {.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000};
 	}
 
 	constexpr equili::MarketConfig ethUsdc // the standard ETH/USDC market (spec 4.4)
@@ -118,7 +119,7 @@ namespace
 
 	void TestAddAsset()
 	{
-		equili::MatchingEngine engine{FeeAccount()};
+		equili::MatchingEngine engine{StandardConfig()};
 		engine.AddAsset(1, "ETH", 18);
 		Expect(engine, "AssetAdded ETH", "a valid asset");
 		engine.AddAsset(1, "WETH", 18);
@@ -141,7 +142,7 @@ namespace
 
 	void TestAddMarket()
 	{
-		equili::MatchingEngine engine{FeeAccount()};
+		equili::MatchingEngine engine{StandardConfig()};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.TakeEvents();
@@ -180,14 +181,14 @@ namespace
 
 	void TestMarketStatus()
 	{
-		equili::MatchingEngine engine{FeeAccount()};
+		equili::MatchingEngine engine{StandardConfig()};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
 		engine.Deposit(AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
 		engine.TakeEvents();
 
-		equili::NewOrder order{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10}; // 1 ETH at 3000.00
+		equili::NewOrder order{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = 86'400'000}; // 1 ETH at 3000.00, good for a day
 		engine.Submit(order);
 		Expect(engine, "OrderRejected MarketHalted", "a new market starts halted");
 
@@ -212,11 +213,61 @@ namespace
 		Check(events.size() == 2 && std::holds_alternative<equili::OrderAccepted>(events[0]) && std::holds_alternative<equili::OrderRested>(events[1]), "the open market takes the order");
 	}
 
-	void TestFatalDeposits()
+	void TestOrderExpiry()
 	{
+		equili::MatchingEngine engine{StandardConfig()};
+		engine.AddAsset(1, "ETH", 18);
+		engine.AddAsset(2, "USDC", 6);
+		engine.AddMarket(ethUsdc);
+		engine.SetMarketStatus(1, equili::MarketStatus::Open);
+		engine.Deposit(AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
+		engine.AdvanceTime(1'000);
+		engine.TakeEvents();
+
+		const auto submit{[&](const equili::Time expiresAt, const equili::Quantity quantity = 10'000, const equili::Bps maxFeeBps = 10) // an IOC buy at 3000.00: "accepted" or the reject reason
+		{
+			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Ioc, .price = 300'000, .quantity = quantity, .maxFeeBps = maxFeeBps, .expiresAt = expiresAt});
+			const std::vector<equili::Event> events{engine.TakeEvents()};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			return std::string{"accepted"};
+		}};
+		const equili::Time lifetime{2'592'000'000};
+
+		Check(submit(61'000) == "Expired", "an effective expiry (expiresAt - margin) equal to now");
+		Check(submit(61'001) == "accepted", "an effective expiry 1 ms after now");
+		Check(submit(1'000) == "Expired", "expiresAt equal to now");
+		Check(submit(std::numeric_limits<equili::Time>::min()) == "Expired", "the smallest possible expiresAt");
+		Check(submit(1'000 + lifetime) == "accepted", "a lifetime of exactly maxOrderLifetimeMs");
+		Check(submit(1'001 + lifetime) == "ExpiryTooFar", "a lifetime 1 ms too long");
+		Check(submit(std::numeric_limits<equili::Time>::max()) == "ExpiryTooFar", "the largest possible expiresAt");
+		Check(submit(0, 10'000, 5) == "FeeLimitTooLow", "FeeLimitTooLow comes before Expired");
+		Check(submit(0, 1'000'000) == "Expired", "Expired comes before InsufficientBalance");
+	}
+
+	void TestFatal()
+	{
+		ExpectFatal([]
+		{
+			equili::EngineConfig config{StandardConfig()};
+			config.expiryMarginMs = -1;
+			const equili::MatchingEngine engine{config};
+		}, "Init with a negative expiryMarginMs");
+		ExpectFatal([]
+		{
+			equili::EngineConfig config{StandardConfig()};
+			config.maxOrderLifetimeMs = 0;
+			const equili::MatchingEngine engine{config};
+		}, "Init with maxOrderLifetimeMs 0");
+		ExpectFatal([]
+		{
+			equili::MatchingEngine engine{StandardConfig()};
+			engine.AdvanceTime(1'000);
+			engine.AdvanceTime(999);
+		}, "time going backwards");
+
 		const auto engineWithUsdc{[]
 		{
-			equili::MatchingEngine engine{FeeAccount()};
+			equili::MatchingEngine engine{StandardConfig()};
 			engine.AddAsset(2, "USDC", 6);
 			return engine;
 		}};
@@ -231,7 +282,8 @@ int main()
 	TestAddAsset();
 	TestAddMarket();
 	TestMarketStatus();
-	TestFatalDeposits();
+	TestOrderExpiry();
+	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";
 	else std::cout << failures << " of " << checks << " checks failed\n";
