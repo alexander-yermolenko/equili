@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -56,14 +57,26 @@ namespace equili
 			OrderBook book{};
 		};
 
+		struct Expiry
+		{
+			Time at{};
+			OrderId orderId{};
+			MarketId marketId{};
+
+			auto operator<=>(const Expiry&) const = default;
+		};
+
 		void Reject(const NewOrder&, RejectReason);
 		void AdminReject(CommandType, RejectReason);
 		void Settle(const MarketConfig&, const Trade&);
+		Expiry ExpiryOf(MarketId, const Order&) const;
+		void Remove(Market&, const Order&, DoneReason);
 
 		EngineConfig config{};
 		Time now{};
 		std::map<AssetId, Asset> assets{};
 		std::map<MarketId, Market> markets{};
+		std::set<Expiry> expiryQueue{};
 		Ledger ledger{};
 		OrderId nextOrderId{1};
 		TradeId nextTradeId{1};

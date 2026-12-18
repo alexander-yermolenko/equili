@@ -1,0 +1,24 @@
+scenario "Orders stop matching one margin before their signed expiry"
+fixture standard # expiryMarginMs = 60000
+
+deposit S ETH 10
+expect  deposit S ETH 10
+deposit B USDC 100000
+expect  deposit B USDC 100000
+
+time    1000
+order   S sell 3000.00 1.0 gtc expires=120000 as=s1 # expiresAt 121000, stops matching at 61000
+expect  accepted s1
+expect  rested s1 3000.00 1.0
+
+order   S sell 3000.00 1.0 gtc expires=60000 as=s2 # effective expiry 1000 is not after now
+expect  rejected s2 Expired
+
+advance 59999 # now 60999: s1 is still live
+
+advance 1 # now 61000: s1 expires
+expect  done s1 Expired filled=0
+
+order   B buy 3000.00 1.0 ioc as=b1
+expect  accepted b1
+expect  done b1 IocRemainderCancelled filled=0

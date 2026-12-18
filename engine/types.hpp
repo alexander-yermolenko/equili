@@ -58,6 +58,7 @@ namespace equili
 	{
 		Filled,
 		Cancelled,
+		Expired,
 		IocRemainderCancelled,
 		SelfTradePrevented
 	};
@@ -97,5 +98,4 @@ namespace equili
 		Bps takerFeeBps{};
 		Bps makerFeeBps{};
 	};
-
 }

@@ -108,6 +108,14 @@ namespace equili
 	{
 		if (timestamp < now) Fatal("time can't go backwards");
 		now = timestamp;
+		while (!expiryQueue.empty() && expiryQueue.begin()->at <= now)
+		{
+			const Expiry expiry{*expiryQueue.begin()};
+			Market& market{markets.at(expiry.marketId)};
+			const Order* order{market.book.Find(expiry.orderId)};
+			if (order == nullptr) Fatal("the expiry queue has an order that isn't in its book");
+			Remove(market, *order, DoneReason::Expired);
+		}
 	}
 
 	void MatchingEngine::Deposit(const Address & account, const AssetId asset, const Amount amount)
@@ -205,6 +213,7 @@ namespace equili
 			if (makerAfter.remaining == 0)
 			{
 				events.push_back(OrderDone{.orderId = maker->id, .account = maker->account, .marketId = market.id, .reason = DoneReason::Filled, .filled = maker->quantity, .remaining = 0});
+				expiryQueue.erase(ExpiryOf(market.id, *maker));
 			}
 			taker.remaining -= quantity;
 			book.FillBest(makerSide, quantity);
@@ -214,6 +223,7 @@ namespace equili
 		if (rests)
 		{
 			book.Add(taker);
+			expiryQueue.insert(ExpiryOf(market.id, taker));
 			events.push_back(OrderRested{.orderId = taker.id, .price = taker.price, .remaining = taker.remaining});
 		}
 		else
@@ -235,11 +245,7 @@ namespace equili
 			const Order* order{market.book.Find(id)};
 			if (order == nullptr || order->account != account) continue;
 
-			const AssetId asset{LockAsset(market.config, order->side)};
-			const Amount lock{LockRequirement(market.config, *order)};
-			events.push_back(OrderDone{.orderId = id, .account = account, .marketId = marketId, .reason = DoneReason::Cancelled, .filled = order->quantity - order->remaining, .remaining = order->remaining});
-			market.book.Cancel(id);
-			ledger.Unlock(account, asset, lock);
+			Remove(market, *order, DoneReason::Cancelled);
 			return;
 		}
 
@@ -271,6 +277,23 @@ namespace equili
 		ledger.SpendLocked(seller, market.baseAsset, base);
 		ledger.Credit(seller, market.quoteAsset, trade.quoteAmount - sellerFee);
 		ledger.Credit(config.feeAccount, market.quoteAsset, trade.makerFee + trade.takerFee);
+	}
+
+	MatchingEngine::Expiry MatchingEngine::ExpiryOf(const MarketId marketId, const Order& order) const
+	{
+		return Expiry{.at = order.expiresAt - config.expiryMarginMs, .orderId = order.id, .marketId = marketId};
+	}
+
+	void MatchingEngine::Remove(Market& market, const Order& order, const DoneReason reason)
+	{
+		const OrderId id{order.id};
+		const Address account{order.account};
+		const AssetId asset{LockAsset(market.config, order.side)};
+		const Amount lock{LockRequirement(market.config, order)};
+		events.push_back(OrderDone{.orderId = id, .account = account, .marketId = market.config.id, .reason = reason, .filled = order.quantity - order.remaining, .remaining = order.remaining});
+		expiryQueue.erase(ExpiryOf(market.config.id, order));
+		market.book.Cancel(id);
+		ledger.Unlock(account, asset, lock);
 	}
 
 	std::vector<Event> MatchingEngine::TakeEvents()
