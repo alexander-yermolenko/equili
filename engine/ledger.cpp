@@ -8,6 +8,13 @@ namespace equili
 		accounts[account][asset].available += amount;
 	}
 
+	void Ledger::Debit(const Address& account, const AssetId asset, const Amount amount)
+	{
+		Balance& balance{accounts[account][asset]};
+		if (balance.available < amount) Fatal("debiting more than is available");
+		balance.available -= amount;
+	}
+
 	bool Ledger::Lock(const Address& account, const AssetId asset, const Amount amount)
 	{
 		Balance& balance{accounts[account][asset]};

@@ -252,6 +252,17 @@ namespace equili
 		events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
 	}
 
+	void MatchingEngine::Withdraw(const WithdrawRequest& request)
+	{
+		if (!ledger.HasAccount(request.account)) return Reject(request, RejectReason::UnknownAccount);
+		if (!assets.contains(request.asset)) return Reject(request, RejectReason::UnknownAsset);
+		if (request.amount == 0) return Reject(request, RejectReason::InvalidAmount);
+		if (ledger.Get(request.account, request.asset).available < request.amount) return Reject(request, RejectReason::InsufficientBalance);
+
+		ledger.Debit(request.account, request.asset, request.amount);
+		events.push_back(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = request.account, .asset = request.asset, .amount = request.amount, .forced = false});
+	}
+
 	const OrderBook* MatchingEngine::Book(const MarketId id) const
 	{
 		const auto found{markets.find(id)};
@@ -304,6 +315,11 @@ namespace equili
 	void MatchingEngine::Reject(const NewOrder& request, const RejectReason reason)
 	{
 		events.push_back(OrderRejected{.account = request.account, .marketId = request.marketId, .reason = reason});
+	}
+
+	void MatchingEngine::Reject(const WithdrawRequest& request, const RejectReason reason)
+	{
+		events.push_back(WithdrawalRejected{.account = request.account, .asset = request.asset, .amount = request.amount, .requestId = request.requestId, .reason = reason});
 	}
 
 	void MatchingEngine::AdminReject(const CommandType command, const RejectReason reason)

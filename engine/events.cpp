@@ -13,6 +13,7 @@ namespace equili
 			case RejectReason::UnknownAsset: return "UnknownAsset";
 			case RejectReason::InvalidPrice: return "InvalidPrice";
 			case RejectReason::InvalidQuantity: return "InvalidQuantity";
+			case RejectReason::InvalidAmount: return "InvalidAmount";
 			case RejectReason::FeeLimitTooLow: return "FeeLimitTooLow";
 			case RejectReason::FeeLimitTooHigh: return "FeeLimitTooHigh";
 			case RejectReason::Expired: return "Expired";

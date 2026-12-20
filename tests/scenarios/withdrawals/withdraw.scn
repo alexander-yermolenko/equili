@@ -1,0 +1,43 @@
+scenario "A withdrawal takes out available funds, while locked funds stay put"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit S ETH 1
+expect  deposit S ETH 1
+
+order   A buy 3000.00 1.0 gtc as=a1 # locks 3003, leaving 6997 available
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+
+withdraw A USDC 6998
+expect  withdrawal-rejected A InsufficientBalance
+
+withdraw A USDC 6997
+expect  withdrawal A USDC 6997
+assert  balance A USDC available=0 locked=3003
+
+withdraw A USDC 0
+expect  withdrawal-rejected A InvalidAmount
+
+withdraw B USDC 0 # B has never deposited, and the account is checked first
+expect  withdrawal-rejected B UnknownAccount
+
+# trade proceeds come out like any other funds, in any asset, fees included
+order   S sell 3000.00 1.0 ioc as=s1
+expect  accepted s1
+expect  trade 3000.00 1.0 maker=a1 taker=s1 maker-fee=0 taker-fee=3
+expect  done a1 Filled filled=1.0
+expect  done s1 Filled filled=1.0
+
+withdraw S USDC 2997
+expect  withdrawal S USDC 2997
+withdraw A ETH 1
+expect  withdrawal A ETH 1
+withdraw FEE USDC 3
+expect  withdrawal FEE USDC 3
+
+assert  balance A USDC available=3 locked=0
+assert  balance A ETH available=0 locked=0
+assert  balance S USDC available=0 locked=0
+assert  balance FEE USDC available=0 locked=0

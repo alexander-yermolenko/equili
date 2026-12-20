@@ -16,6 +16,7 @@ namespace equili
 	{
 	public:
 		void Credit(const Address&, AssetId, Amount);
+		void Debit(const Address&, AssetId, Amount);
 		bool Lock(const Address&, AssetId, Amount);
 		void Unlock(const Address&, AssetId, Amount);
 		void SpendLocked(const Address&, AssetId, Amount);

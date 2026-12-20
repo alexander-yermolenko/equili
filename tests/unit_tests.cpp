@@ -244,6 +244,33 @@ namespace
 		Check(submit(0, 1'000'000) == "Expired", "Expired comes before InsufficientBalance");
 	}
 
+	void TestWithdraw()
+	{
+		equili::MatchingEngine engine{StandardConfig()};
+		engine.AddAsset(2, "USDC", 6);
+		engine.Deposit(AddressOf(1), 2, 5'000'000); // 5 USDC
+		engine.TakeEvents();
+
+		const auto withdraw{[&](const std::uint8_t account, const equili::AssetId asset, const equili::Amount amount) // the outcome as short text
+		{
+			engine.Withdraw({.account = AddressOf(account), .asset = asset, .amount = amount, .requestId = 7});
+			const std::vector<equili::Event> events{engine.TakeEvents()};
+			if (events.size() != 1) return std::to_string(events.size()) + " events";
+			if (const auto* e{std::get_if<equili::WithdrawalApproved>(&events.front())}) return "approved #" + std::to_string(e->withdrawalId) + " " + equili::ToString(e->amount);
+			if (const auto* e{std::get_if<equili::WithdrawalRejected>(&events.front())}) return std::string{equili::Name(e->reason)} + (e->requestId == 7 ? "" : " without its requestId");
+			return std::string{"another event"};
+		}};
+
+		Check(withdraw(2, 9, 0) == "UnknownAccount", "the account is checked first");
+		Check(withdraw(1, 9, 0) == "UnknownAsset", "then the asset");
+		Check(withdraw(1, 2, 0) == "InvalidAmount", "then the amount");
+		Check(withdraw(1, 2, 5'000'001) == "InsufficientBalance", "then the available balance");
+		Check(withdraw(1, 2, 2'000'000) == "approved #1 2000000", "a withdrawal within the balance");
+		Check(withdraw(1, 2, 3'000'000) == "approved #2 3000000", "withdrawing exactly what is left");
+		Check(withdraw(1, 2, 1) == "InsufficientBalance", "an emptied account");
+		Check(engine.Balances().Get(AddressOf(1), 2).available == 0, "the balance is 0 after both withdrawals");
+	}
+
 	void TestFatal()
 	{
 		ExpectFatal([]
@@ -264,6 +291,12 @@ namespace
 			engine.AdvanceTime(1'000);
 			engine.AdvanceTime(999);
 		}, "time going backwards");
+		ExpectFatal([]
+		{
+			equili::Ledger ledger{};
+			ledger.Credit(AddressOf(1), 2, 5);
+			ledger.Debit(AddressOf(1), 2, 6);
+		}, "a ledger debit of more than is available");
 
 		const auto engineWithUsdc{[]
 		{
@@ -283,6 +316,7 @@ int main()
 	TestAddMarket();
 	TestMarketStatus();
 	TestOrderExpiry();
+	TestWithdraw();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

@@ -14,6 +14,7 @@ namespace equili
 	using MarketId = std::uint16_t;
 	using OrderId = std::uint64_t;
 	using TradeId = std::uint64_t;
+	using WithdrawalId = std::uint64_t;
 	using Time = std::int64_t;
 	using Address = std::array<std::uint8_t, 20>;
 	using Hash = std::array<std::uint8_t, 32>;
@@ -40,6 +41,7 @@ namespace equili
 		UnknownAsset,
 		InvalidPrice,
 		InvalidQuantity,
+		InvalidAmount,
 		FeeLimitTooLow,
 		FeeLimitTooHigh,
 		Expired,

@@ -84,7 +84,25 @@ namespace equili
 		RejectReason reason{};
 	};
 
-	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected>;
+	struct WithdrawalApproved
+	{
+		WithdrawalId withdrawalId{};
+		Address account{};
+		AssetId asset{};
+		Amount amount{};
+		bool forced{};
+	};
+
+	struct WithdrawalRejected
+	{
+		Address account{};
+		AssetId asset{};
+		Amount amount{};
+		std::uint64_t requestId{};
+		RejectReason reason{};
+	};
+
+	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, WithdrawalApproved, WithdrawalRejected>;
 
 	const char* Name(RejectReason);
 	const char* Name(DoneReason);

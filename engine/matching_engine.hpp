@@ -33,6 +33,14 @@ namespace equili
 		Time expiresAt{};
 	};
 
+	struct WithdrawRequest
+	{
+		Address account{};
+		AssetId asset{};
+		Amount amount{};
+		std::uint64_t requestId{};
+	};
+
 	class MatchingEngine
 	{
 	public:
@@ -45,6 +53,7 @@ namespace equili
 		void Deposit(const Address&, AssetId, Amount);
 		void Submit(const NewOrder&);
 		void Cancel(const Address&, OrderId);
+		void Withdraw(const WithdrawRequest&);
 		const OrderBook* Book(MarketId) const;
 		const Ledger& Balances() const;
 		std::vector<Event> TakeEvents();
@@ -67,6 +76,7 @@ namespace equili
 		};
 
 		void Reject(const NewOrder&, RejectReason);
+		void Reject(const WithdrawRequest&, RejectReason);
 		void AdminReject(CommandType, RejectReason);
 		void Settle(const MarketConfig&, const Trade&);
 		Expiry ExpiryOf(MarketId, const Order&) const;
@@ -80,6 +90,7 @@ namespace equili
 		Ledger ledger{};
 		OrderId nextOrderId{1};
 		TradeId nextTradeId{1};
+		WithdrawalId nextWithdrawalId{1};
 		std::vector<Event> events{};
 	};
 }
