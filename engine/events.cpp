@@ -39,6 +39,7 @@ namespace equili
 			case DoneReason::Expired: return "Expired";
 			case DoneReason::IocRemainderCancelled: return "IocRemainderCancelled";
 			case DoneReason::SelfTradePrevented: return "SelfTradePrevented";
+			case DoneReason::ForcedExit: return "ForcedExit";
 		}
 		return "?";
 	}

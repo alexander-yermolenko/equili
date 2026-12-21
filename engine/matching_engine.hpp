@@ -50,9 +50,11 @@ namespace equili
 		void AddMarket(const MarketConfig&);
 		void SetMarketStatus(MarketId, MarketStatus);
 		void AdvanceTime(Time);
-		void Deposit(const Address&, AssetId, Amount);
+		void Deposit(ChainEventId, const Address&, AssetId, Amount);
+		void ChainWithdraw(ChainEventId, const Address&, AssetId, Amount);
 		void Submit(const NewOrder&);
 		void Cancel(const Address&, OrderId);
+		void CancelAll(const Address&, MarketId);
 		void Withdraw(const WithdrawRequest&);
 		const OrderBook* Book(MarketId) const;
 		const Ledger& Balances() const;
@@ -81,6 +83,8 @@ namespace equili
 		void Settle(const MarketConfig&, const Trade&);
 		Expiry ExpiryOf(MarketId, const Order&) const;
 		void Remove(Market&, const Order&, DoneReason);
+		std::uint32_t RemoveAll(const Address&, MarketId, DoneReason);
+		void CheckChainEvent(ChainEventId);
 
 		EngineConfig config{};
 		Time now{};
@@ -91,6 +95,7 @@ namespace equili
 		OrderId nextOrderId{1};
 		TradeId nextTradeId{1};
 		WithdrawalId nextWithdrawalId{1};
+		ChainEventId lastChainEventId{};
 		std::vector<Event> events{};
 	};
 }

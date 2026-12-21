@@ -185,7 +185,7 @@ namespace
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
-		engine.Deposit(AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
+		engine.Deposit(1, AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
 		engine.TakeEvents();
 
 		equili::NewOrder order{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = 86'400'000}; // 1 ETH at 3000.00, good for a day
@@ -220,7 +220,7 @@ namespace
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
 		engine.SetMarketStatus(1, equili::MarketStatus::Open);
-		engine.Deposit(AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
+		engine.Deposit(1, AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
 		engine.AdvanceTime(1'000);
 		engine.TakeEvents();
 
@@ -248,7 +248,7 @@ namespace
 	{
 		equili::MatchingEngine engine{StandardConfig()};
 		engine.AddAsset(2, "USDC", 6);
-		engine.Deposit(AddressOf(1), 2, 5'000'000); // 5 USDC
+		engine.Deposit(1, AddressOf(1), 2, 5'000'000); // 5 USDC
 		engine.TakeEvents();
 
 		const auto withdraw{[&](const std::uint8_t account, const equili::AssetId asset, const equili::Amount amount) // the outcome as short text
@@ -269,6 +269,15 @@ namespace
 		Check(withdraw(1, 2, 3'000'000) == "approved #2 3000000", "withdrawing exactly what is left");
 		Check(withdraw(1, 2, 1) == "InsufficientBalance", "an emptied account");
 		Check(engine.Balances().Get(AddressOf(1), 2).available == 0, "the balance is 0 after both withdrawals");
+	}
+
+	void TestCancelAll()
+	{
+		equili::MatchingEngine engine{StandardConfig()};
+		engine.CancelAll(AddressOf(1), 77);
+		const std::vector<equili::Event> events{engine.TakeEvents()};
+		const auto* done{events.size() == 1 ? std::get_if<equili::CancelAllDone>(&events.front()) : nullptr};
+		Check(done != nullptr && done->marketId == 77 && done->cancelledCount == 0, "CancelAll is never rejected, not even for a market that doesn't exist");
 	}
 
 	void TestFatal()
@@ -304,8 +313,22 @@ namespace
 			engine.AddAsset(2, "USDC", 6);
 			return engine;
 		}};
-		ExpectFatal([&] { engineWithUsdc().Deposit(AddressOf(1), 9, 1); }, "a deposit of an asset that isn't listed");
-		ExpectFatal([&] { engineWithUsdc().Deposit(AddressOf(1), 2, 0); }, "a deposit of 0");
+		ExpectFatal([&] { engineWithUsdc().Deposit(1, AddressOf(1), 9, 1); }, "a deposit of an asset that isn't listed");
+		ExpectFatal([&] { engineWithUsdc().Deposit(1, AddressOf(1), 2, 0); }, "a deposit of 0");
+		ExpectFatal([&] { engineWithUsdc().Deposit(2, AddressOf(1), 2, 1); }, "a chain event that skips an id");
+		ExpectFatal([&]
+		{
+			equili::MatchingEngine engine{engineWithUsdc()};
+			engine.Deposit(1, AddressOf(1), 2, 1);
+			engine.Deposit(1, AddressOf(1), 2, 1);
+		}, "a chain event that arrives twice");
+		ExpectFatal([&]
+		{
+			equili::MatchingEngine engine{engineWithUsdc()};
+			engine.Deposit(1, AddressOf(1), 2, 1);
+			engine.ChainWithdraw(1, AddressOf(1), 2, 1);
+		}, "deposits and chain withdrawals sharing one counter");
+		ExpectFatal([&] { engineWithUsdc().ChainWithdraw(1, AddressOf(1), 9, 1); }, "a chain withdrawal of an asset that isn't listed");
 	}
 }
 
@@ -317,6 +340,7 @@ int main()
 	TestMarketStatus();
 	TestOrderExpiry();
 	TestWithdraw();
+	TestCancelAll();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

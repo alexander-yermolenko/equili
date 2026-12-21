@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace equili
 {
@@ -118,11 +119,12 @@ namespace equili
 		}
 	}
 
-	void MatchingEngine::Deposit(const Address & account, const AssetId asset, const Amount amount)
+	void MatchingEngine::Deposit(const ChainEventId chainEventId, const Address& account, const AssetId asset, const Amount amount)
 	{
+		CheckChainEvent(chainEventId);
 		if (!assets.contains(asset) || amount == 0) Fatal("a deposit must be of a listed asset and more than 0");
 		ledger.Credit(account, asset, amount);
-		events.push_back(DepositCredited{.account = account, .asset = asset, .amount = amount});
+		events.push_back(DepositCredited{.chainEventId = chainEventId, .account = account, .asset = asset, .amount = amount});
 	}
 
 	void MatchingEngine::Submit(const NewOrder& request)
@@ -252,6 +254,23 @@ namespace equili
 		events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
 	}
 
+	void MatchingEngine::ChainWithdraw(const ChainEventId chainEventId, const Address& account, const AssetId asset, const Amount amount)
+	{
+		CheckChainEvent(chainEventId);
+		if (!assets.contains(asset)) Fatal("a chain withdrawal must be of a listed asset");
+
+		RemoveAll(account, 0, DoneReason::ForcedExit);
+		const Amount approved{std::min(amount, ledger.Get(account, asset).available)};
+		if (approved > 0) ledger.Debit(account, asset, approved);
+		events.push_back(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = account, .asset = asset, .amount = approved, .forced = true});
+	}
+
+	void MatchingEngine::CancelAll(const Address& account, const MarketId marketId)
+	{
+		const std::uint32_t count{RemoveAll(account, marketId, DoneReason::Cancelled)};
+		events.push_back(CancelAllDone{.account = account, .marketId = marketId, .cancelledCount = count});
+	}
+
 	void MatchingEngine::Withdraw(const WithdrawRequest& request)
 	{
 		if (!ledger.HasAccount(request.account)) return Reject(request, RejectReason::UnknownAccount);
@@ -305,6 +324,36 @@ namespace equili
 		expiryQueue.erase(ExpiryOf(market.config.id, order));
 		market.book.Cancel(id);
 		ledger.Unlock(account, asset, lock);
+	}
+
+	std::uint32_t MatchingEngine::RemoveAll(const Address& account, const MarketId marketId, const DoneReason reason)
+	{
+		std::vector<std::pair<OrderId, MarketId>> found{};
+		for (const auto& [id, market] : markets)
+		{
+			if (marketId != 0 && id != marketId) continue;
+			const auto collect{[&](const Order& order)
+			{
+				if (order.account == account) found.emplace_back(order.id, id);
+				return true;
+			}};
+			market.book.ForEachOrder(Side::Buy, collect);
+			market.book.ForEachOrder(Side::Sell, collect);
+		}
+		std::sort(found.begin(), found.end());
+
+		for (const auto& [orderId, id] : found)
+		{
+			Market& market{markets.at(id)};
+			Remove(market, *market.book.Find(orderId), reason);
+		}
+		return static_cast<std::uint32_t>(found.size());
+	}
+
+	void MatchingEngine::CheckChainEvent(const ChainEventId chainEventId)
+	{
+		if (chainEventId != lastChainEventId + 1) Fatal("chain events must arrive in order, without gaps");
+		lastChainEventId = chainEventId;
 	}
 
 	std::vector<Event> MatchingEngine::TakeEvents()

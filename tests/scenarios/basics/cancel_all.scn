@@ -1,0 +1,42 @@
+scenario "CancelAll cancels an account's orders in one market or in all of them, oldest first"
+fixture standard
+
+deposit A USDC 20000
+expect  deposit A USDC 20000
+deposit B ETH 1
+expect  deposit B ETH 1
+
+order   A buy 3000.00 1.0 gtc as=a1 # order 1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+order   A buy 60000.00 0.1 gtc market=BTC/USDC as=a2 # order 2
+expect  accepted a2
+expect  rested a2 60000.00 0.1
+order   B sell 3100.00 1.0 gtc as=b1 # order 3 is B's, so it must stay
+expect  accepted b1
+expect  rested b1 3100.00 1.0
+order   A buy 2900.00 1.0 gtc as=a3 # order 4
+expect  accepted a3
+expect  rested a3 2900.00 1.0
+
+# one market: only that market's orders go
+cancel-all A ETH/USDC
+expect  done a1 Cancelled filled=0
+expect  done a3 Cancelled filled=0
+expect  cancel-all-done A 2
+assert  empty ETH/USDC bid
+assert  level BTC/USDC bid 60000.00 qty=0.1 orders=1
+
+# every market, and cancels work in a halted market too
+halt    BTC/USDC
+expect  market-status BTC/USDC Halted
+cancel-all A
+expect  done a2 Cancelled filled=0
+expect  cancel-all-done A 1
+
+# with nothing left to cancel, it still isn't rejected
+cancel-all A
+expect  cancel-all-done A 0
+
+assert  balance A USDC available=20000 locked=0
+assert  level ETH/USDC ask 3100.00 qty=1.0 orders=1

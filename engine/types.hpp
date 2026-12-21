@@ -15,6 +15,7 @@ namespace equili
 	using OrderId = std::uint64_t;
 	using TradeId = std::uint64_t;
 	using WithdrawalId = std::uint64_t;
+	using ChainEventId = std::uint64_t;
 	using Time = std::int64_t;
 	using Address = std::array<std::uint8_t, 20>;
 	using Hash = std::array<std::uint8_t, 32>;
@@ -62,7 +63,8 @@ namespace equili
 		Cancelled,
 		Expired,
 		IocRemainderCancelled,
-		SelfTradePrevented
+		SelfTradePrevented,
+		ForcedExit
 	};
 
 	enum class MarketStatus : std::uint8_t

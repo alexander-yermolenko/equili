@@ -35,6 +35,7 @@ namespace equili
 
 	struct DepositCredited
 	{
+		ChainEventId chainEventId{};
 		Address account{};
 		AssetId asset{};
 		Amount amount{};
@@ -84,6 +85,13 @@ namespace equili
 		RejectReason reason{};
 	};
 
+	struct CancelAllDone
+	{
+		Address account{};
+		MarketId marketId{};
+		std::uint32_t cancelledCount{};
+	};
+
 	struct WithdrawalApproved
 	{
 		WithdrawalId withdrawalId{};
@@ -102,7 +110,7 @@ namespace equili
 		RejectReason reason{};
 	};
 
-	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, WithdrawalApproved, WithdrawalRejected>;
+	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, WithdrawalApproved, WithdrawalRejected>;
 
 	const char* Name(RejectReason);
 	const char* Name(DoneReason);

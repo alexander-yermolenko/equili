@@ -1,0 +1,57 @@
+scenario "A forced exit cancels every order of the account, then pays out what is available"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit A ETH 1
+expect  deposit A ETH 1
+deposit B ETH 2
+expect  deposit B ETH 2
+
+order   A buy 60000.00 0.1 gtc market=BTC/USDC as=a1 # order 1, locks 6006 USDC
+expect  accepted a1
+expect  rested a1 60000.00 0.1
+order   A sell 3100.00 0.5 gtc as=a2 # order 2, locks 0.5 ETH
+expect  accepted a2
+expect  rested a2 3100.00 0.5
+order   B sell 3200.00 1.0 gtc as=b1 # order 3 is someone else's, so it must stay
+expect  accepted b1
+expect  rested b1 3200.00 1.0
+order   A buy 3000.00 1.0 gtc as=a3 # order 4, locks 3003 USDC
+expect  accepted a3
+expect  rested a3 3000.00 1.0
+
+order   B sell 3000.00 0.2 ioc as=b2 # fills a3 by 0.2
+expect  accepted b2
+expect  trade 3000.00 0.2 maker=a3 taker=b2 maker-fee=0 taker-fee=0.6
+expect  done b2 Filled filled=0.2
+assert  balance A USDC available=991.6 locked=8408.4
+
+# A asks for more USDC than it has. The cancels come first, oldest order first across both markets,
+# so the payout includes everything those orders had locked
+chain-withdraw A USDC 20000
+expect  done a1 ForcedExit filled=0
+expect  done a2 ForcedExit filled=0
+expect  done a3 ForcedExit filled=0.2
+expect  withdrawal A USDC 9400 forced
+
+assert  balance A USDC available=0 locked=0
+assert  balance A ETH available=1.2 locked=0 # the exit asked for USDC, so the ETH stays
+assert  empty ETH/USDC bid
+assert  empty BTC/USDC bid
+assert  level ETH/USDC ask 3200.00 qty=1.0 orders=1
+
+# asking for less than is available pays out exactly that
+chain-withdraw A ETH 0.4
+expect  withdrawal A ETH 0.4 forced
+assert  balance A ETH available=0.8 locked=0
+
+# an account that doesn't exist gets 0, and still doesn't exist afterwards
+chain-withdraw Z USDC 5
+expect  withdrawal Z USDC 0 forced
+withdraw Z USDC 1
+expect  withdrawal-rejected Z UnknownAccount
+
+assert  balance B USDC available=599.4 locked=0
+assert  balance B ETH available=0.8 locked=1
+assert  balance FEE USDC available=0.6 locked=0
