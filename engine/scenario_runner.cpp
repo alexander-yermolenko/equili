@@ -179,6 +179,31 @@ namespace
 		return options;
 	}
 
+	equili::Hash HashOf(const std::string& label) // spec 15.1: the label's ASCII bytes, zero-padded to 32 bytes
+	{
+		if (label.size() > 32) throw std::runtime_error{"the label " + label + " is longer than 32 bytes"};
+		equili::Hash hash{};
+		for (std::size_t i{}; i < label.size(); ++i) hash[i] = static_cast<std::uint8_t>(label[i]);
+		return hash;
+	}
+
+	std::string LabelOf(const equili::Hash& hash) // the other way round, for messages
+	{
+		std::string label{};
+		for (const std::uint8_t byte : hash)
+		{
+			if (byte == 0) break;
+			label += static_cast<char>(byte);
+		}
+		return label;
+	}
+
+	struct SentOrder // what chain-cancel needs to know about an order the scenario sent
+	{
+		equili::Hash hash{};
+		equili::Time expiresAt{};
+	};
+
 	equili::Time ToTime(const std::string& text) // milliseconds, like "60000"
 	{
 		std::size_t used{};
@@ -217,6 +242,9 @@ namespace
 		std::map<std::string, equili::OrderId> orders{}; // as=label -> orderId
 		std::map<equili::OrderId, std::string> orderLabels{}; // orderId -> label, for messages
 		std::map<equili::OrderId, equili::MarketId> orderMarkets{}; // which market each order went to
+		std::map<equili::OrderId, equili::Hash> orderHashes{}; // and the hash it was accepted with
+		std::map<std::string, SentOrder> sentOrders{}; // as=label -> its hash and expiry, accepted or not
+		int unlabeledOrders{}; // orders without as= get the hashes "#1", "#2" and so on
 		std::map<equili::AssetId, equili::Amount> deposited{}; // for the conservation check
 		std::map<equili::AssetId, equili::Amount> withdrawn{}; // approved withdrawals, for the same check
 		std::vector<equili::Event> pending{}; // the last command's events
@@ -327,6 +355,18 @@ namespace
 				if (credited != nullptr && credited->chainEventId != lastChainEventId) throw std::runtime_error{"DepositCredited must echo its chainEventId"};
 			}
 		}
+		else if (statement == "chain-cancel")
+		{
+			const auto found{sentOrders.find(Word(words, 2))};
+			if (found == sentOrders.end()) throw std::runtime_error{"no order was sent as " + words[2]};
+			engine->ChainCancel(++lastChainEventId, Account(words[1]), found->second.hash, found->second.expiresAt);
+			TakeEvents("");
+			for (const equili::Event& event : pending)
+			{
+				const auto* applied{std::get_if<equili::ChainCancelApplied>(&event)};
+				if (applied != nullptr && (applied->chainEventId != lastChainEventId || applied->orderHash != found->second.hash)) throw std::runtime_error{"ChainCancelApplied must echo its chainEventId and hash"};
+			}
+		}
 		else if (statement == "chain-withdraw")
 		{
 			const AssetInfo& asset{Asset(Word(words, 2))};
@@ -400,21 +440,28 @@ namespace
 		else throw std::runtime_error{"unknown time in force " + timeInForce};
 
 		std::string label{};
+		std::string hashLabel{};
 		for (const auto& [key, value] : options)
 		{
 			if (key == "as") label = value;
+			else if (key == "hash") hashLabel = value;
+			else if (key == "cid") order.clientOrderId = std::stoull(value);
 			else if (key == "maxfee") order.maxFeeBps = static_cast<equili::Bps>(std::stoi(value));
 			else if (key == "expires") order.expiresAt = now + ToTime(value);
 			else if (key != "market") throw std::runtime_error{"order option " + key + " is not supported yet"};
 		}
+		if (hashLabel.empty()) hashLabel = label.empty() ? "#" + std::to_string(++unlabeledOrders) : label; // '#' starts a comment, so no label can clash
+		order.orderHash = HashOf(hashLabel);
+		if (!label.empty()) sentOrders[label] = SentOrder{.hash = order.orderHash, .expiresAt = order.expiresAt};
+
 		engine->Submit(order);
 		TakeEvents(label);
 		for (const equili::Event& event : pending) // the order's own events must carry what was sent
 		{
 			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
 			const auto* rejected{std::get_if<equili::OrderRejected>(&event)};
-			if (accepted != nullptr && (accepted->marketId != market.id || accepted->expiresAt != order.expiresAt)) throw std::runtime_error{"OrderAccepted must carry the order's market and expiry"};
-			if (rejected != nullptr && rejected->marketId != market.id) throw std::runtime_error{"OrderRejected must carry the order's market"};
+			if (accepted != nullptr && (accepted->marketId != market.id || accepted->expiresAt != order.expiresAt || accepted->orderHash != order.orderHash || accepted->clientOrderId != order.clientOrderId)) throw std::runtime_error{"OrderAccepted must carry the order's market, expiry, hash and client order id"};
+			if (rejected != nullptr && (rejected->marketId != market.id || rejected->orderHash != order.orderHash || rejected->clientOrderId != order.clientOrderId)) throw std::runtime_error{"OrderRejected must carry the order's market, hash and client order id"};
 		}
 	}
 
@@ -428,6 +475,7 @@ namespace
 			{
 				if (accepted->orderId != ++lastOrderId) throw std::runtime_error{"order ids must go 1, 2, 3 and so on, without gaps"};
 				orderMarkets[accepted->orderId] = accepted->marketId;
+				orderHashes[accepted->orderId] = accepted->orderHash;
 				if (!label.empty()) // the order gets its label as soon as it has an id
 				{
 					orders[label] = accepted->orderId;
@@ -438,6 +486,7 @@ namespace
 			{
 				if (trade->id != ++lastTradeId) throw std::runtime_error{"trade ids must go 1, 2, 3 and so on, without gaps"};
 				if (trade->marketId != MarketOfOrder(trade->makerOrderId).id || trade->marketId != MarketOfOrder(trade->takerOrderId).id) throw std::runtime_error{"a trade must be in the market of both its orders"};
+				if (trade->makerOrderHash != orderHashes.at(trade->makerOrderId) || trade->takerOrderHash != orderHashes.at(trade->takerOrderId)) throw std::runtime_error{"a trade must carry the hashes of both its orders"};
 			}
 			else if (const auto* done{std::get_if<equili::OrderDone>(&event)})
 			{
@@ -520,6 +569,12 @@ namespace
 		{
 			const auto* changed{std::get_if<equili::MarketStatusChanged>(&event)};
 			matches = changed != nullptr && changed->marketId == Market(Word(words, 2)).id && equili::Name(changed->status) == Word(words, 3);
+		}
+		else if (kind == "chain-cancel")
+		{
+			const auto* applied{std::get_if<equili::ChainCancelApplied>(&event)};
+			const std::string& order{Word(words, 3)};
+			matches = applied != nullptr && applied->account == Account(Word(words, 2)) && applied->cancelledOrderId == (order == "none" ? 0 : OrderIdOf(order));
 		}
 		else if (kind == "cancel-all-done")
 		{
@@ -663,6 +718,7 @@ namespace
 		if (const auto* e{std::get_if<equili::OrderRested>(&event)}) return "rested " + order(e->orderId) + " " + PriceText(e->price, MarketOfOrder(e->orderId)) + " " + QuantityText(e->remaining, MarketOfOrder(e->orderId));
 		if (const auto* e{std::get_if<equili::OrderDone>(&event)}) return "done " + order(e->orderId) + " " + equili::Name(e->reason) + " filled=" + QuantityText(e->filled, MarketById(e->marketId));
 		if (const auto* e{std::get_if<equili::CancelRejected>(&event)}) return "cancel-rejected " + order(e->orderId);
+		if (const auto* e{std::get_if<equili::ChainCancelApplied>(&event)}) return "chain-cancel " + account(e->account) + " " + (e->cancelledOrderId == 0 ? "none" : order(e->cancelledOrderId)) + " (hash " + LabelOf(e->orderHash) + ")";
 		if (const auto* e{std::get_if<equili::CancelAllDone>(&event)}) return "cancel-all-done " + account(e->account) + " " + std::to_string(e->cancelledCount);
 		if (const auto* e{std::get_if<equili::WithdrawalApproved>(&event)}) return "withdrawal " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset)) + (e->forced ? " forced" : "");
 		if (const auto* e{std::get_if<equili::WithdrawalRejected>(&event)}) return "withdrawal-rejected " + account(e->account) + " " + equili::Name(e->reason);

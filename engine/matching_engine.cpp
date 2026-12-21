@@ -49,6 +49,19 @@ namespace equili
 			return fillable;
 		}
 
+		const Order* FindByHash(const OrderBook& book, const Address& account, const Hash& orderHash)
+		{
+			const Order* found{};
+			const auto match{[&](const Order& order)
+			{
+				if (order.account == account && order.orderHash == orderHash) found = &order;
+				return found == nullptr;
+			}};
+			book.ForEachOrder(Side::Buy, match);
+			if (found == nullptr) book.ForEachOrder(Side::Sell, match);
+			return found;
+		}
+
 		bool ValidSymbol(const std::string& symbol)
 		{
 			if (symbol.empty() || symbol.size() > 16) return false;
@@ -117,6 +130,11 @@ namespace equili
 			if (order == nullptr) Fatal("the expiry queue has an order that isn't in its book");
 			Remove(market, *order, DoneReason::Expired);
 		}
+		while (!seenByExpiry.empty() && seenByExpiry.begin()->first <= now)
+		{
+			seenHashes.erase(seenByExpiry.begin()->second);
+			seenByExpiry.erase(seenByExpiry.begin());
+		}
 	}
 
 	void MatchingEngine::Deposit(const ChainEventId chainEventId, const Address& account, const AssetId asset, const Amount amount)
@@ -143,7 +161,9 @@ namespace equili
 			.quantity = request.quantity,
 			.remaining = request.quantity,
 			.maxFeeBps = request.maxFeeBps,
-			.expiresAt = request.expiresAt
+			.expiresAt = request.expiresAt,
+			.orderHash = request.orderHash,
+			.clientOrderId = request.clientOrderId
 		};
 		const Side makerSide{Opposite(taker.side)};
 		const AssetId lockAsset{LockAsset(market, taker.side)};
@@ -155,6 +175,7 @@ namespace equili
 		if (taker.maxFeeBps > maxAllowedFeeBps) return Reject(request, RejectReason::FeeLimitTooHigh);
 		if (taker.expiresAt <= now || taker.expiresAt - now <= config.expiryMarginMs) return Reject(request, RejectReason::Expired);
 		if (taker.expiresAt - now > config.maxOrderLifetimeMs) return Reject(request, RejectReason::ExpiryTooFar);
+		if (seenHashes.contains(taker.orderHash)) return Reject(request, RejectReason::DuplicateOrder);
 		const Amount lock{LockRequirement(market, taker)};
 		if (ledger.Get(taker.account, lockAsset).available < lock) return Reject(request, RejectReason::InsufficientBalance);
 		if (request.timeInForce == TimeInForce::PostOnly)
@@ -165,7 +186,8 @@ namespace equili
 		if (request.timeInForce == TimeInForce::Fok && FillableQuantity(book, taker) < taker.quantity) return Reject(request, RejectReason::FokNotFillable);
 
 		taker.id = nextOrderId++;
-		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps, .expiresAt = taker.expiresAt});
+		RememberHash(taker.orderHash, taker.expiresAt);
+		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps, .expiresAt = taker.expiresAt, .orderHash = taker.orderHash, .clientOrderId = taker.clientOrderId});
 		ledger.Lock(taker.account, lockAsset, lock);
 		Amount takerLocked{lock};
 
@@ -198,7 +220,9 @@ namespace equili
 				.makerAccount = maker->account,
 				.takerAccount = taker.account,
 				.makerFee = Fee(notional, std::min(market.makerFeeBps, maker->maxFeeBps)),
-				.takerFee = Fee(notional, std::min(market.takerFeeBps, taker.maxFeeBps))
+				.takerFee = Fee(notional, std::min(market.takerFeeBps, taker.maxFeeBps)),
+				.makerOrderHash = maker->orderHash,
+				.takerOrderHash = taker.orderHash
 			};
 			events.push_back(trade);
 			Settle(market, trade);
@@ -252,6 +276,24 @@ namespace equili
 		}
 
 		events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
+	}
+
+	void MatchingEngine::ChainCancel(const ChainEventId chainEventId, const Address& account, const Hash& orderHash, const Time expiresAt)
+	{
+		CheckChainEvent(chainEventId);
+		RememberHash(orderHash, expiresAt);
+
+		OrderId cancelledId{};
+		for (auto& [marketId, market] : markets)
+		{
+			const Order* order{FindByHash(market.book, account, orderHash)};
+			if (order == nullptr) continue;
+
+			cancelledId = order->id;
+			Remove(market, *order, DoneReason::ChainCancelled);
+			break;
+		}
+		events.push_back(ChainCancelApplied{.chainEventId = chainEventId, .account = account, .orderHash = orderHash, .cancelledOrderId = cancelledId});
 	}
 
 	void MatchingEngine::ChainWithdraw(const ChainEventId chainEventId, const Address& account, const AssetId asset, const Amount amount)
@@ -350,6 +392,18 @@ namespace equili
 		return static_cast<std::uint32_t>(found.size());
 	}
 
+	void MatchingEngine::RememberHash(const Hash& hash, const Time expiresAt)
+	{
+		const auto [entry, added]{seenHashes.try_emplace(hash, expiresAt)};
+		if (!added)
+		{
+			if (entry->second >= expiresAt) return;
+			seenByExpiry.erase({entry->second, hash});
+			entry->second = expiresAt;
+		}
+		seenByExpiry.insert({expiresAt, hash});
+	}
+
 	void MatchingEngine::CheckChainEvent(const ChainEventId chainEventId)
 	{
 		if (chainEventId != lastChainEventId + 1) Fatal("chain events must arrive in order, without gaps");
@@ -363,7 +417,7 @@ namespace equili
 
 	void MatchingEngine::Reject(const NewOrder& request, const RejectReason reason)
 	{
-		events.push_back(OrderRejected{.account = request.account, .marketId = request.marketId, .reason = reason});
+		events.push_back(OrderRejected{.account = request.account, .marketId = request.marketId, .orderHash = request.orderHash, .clientOrderId = request.clientOrderId, .reason = reason});
 	}
 
 	void MatchingEngine::Reject(const WithdrawRequest& request, const RejectReason reason)

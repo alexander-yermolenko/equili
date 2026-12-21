@@ -14,5 +14,7 @@ namespace equili
 		Quantity remaining{};
 		Bps maxFeeBps{};
 		Time expiresAt{};
+		Hash orderHash{};
+		std::uint64_t clientOrderId{};
 	};
 }

@@ -18,6 +18,7 @@ namespace equili
 			case RejectReason::FeeLimitTooHigh: return "FeeLimitTooHigh";
 			case RejectReason::Expired: return "Expired";
 			case RejectReason::ExpiryTooFar: return "ExpiryTooFar";
+			case RejectReason::DuplicateOrder: return "DuplicateOrder";
 			case RejectReason::InsufficientBalance: return "InsufficientBalance";
 			case RejectReason::PostOnlyWouldTake: return "PostOnlyWouldTake";
 			case RejectReason::FokNotFillable: return "FokNotFillable";
@@ -39,6 +40,7 @@ namespace equili
 			case DoneReason::Expired: return "Expired";
 			case DoneReason::IocRemainderCancelled: return "IocRemainderCancelled";
 			case DoneReason::SelfTradePrevented: return "SelfTradePrevented";
+			case DoneReason::ChainCancelled: return "ChainCancelled";
 			case DoneReason::ForcedExit: return "ForcedExit";
 		}
 		return "?";

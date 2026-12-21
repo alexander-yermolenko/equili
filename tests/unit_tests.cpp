@@ -36,6 +36,13 @@ namespace
 		return address;
 	}
 
+	equili::Hash HashOf(const std::uint8_t number) // a different order hash for every number
+	{
+		equili::Hash hash{};
+		hash[0] = number;
+		return hash;
+	}
+
 	equili::EngineConfig StandardConfig() // the Init of the standard fixture (spec 4.4)
 	{
 		equili::Address fee{};
@@ -224,9 +231,10 @@ namespace
 		engine.AdvanceTime(1'000);
 		engine.TakeEvents();
 
+		std::uint8_t hashes{};
 		const auto submit{[&](const equili::Time expiresAt, const equili::Quantity quantity = 10'000, const equili::Bps maxFeeBps = 10) // an IOC buy at 3000.00: "accepted" or the reject reason
 		{
-			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Ioc, .price = 300'000, .quantity = quantity, .maxFeeBps = maxFeeBps, .expiresAt = expiresAt});
+			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Ioc, .price = 300'000, .quantity = quantity, .maxFeeBps = maxFeeBps, .expiresAt = expiresAt, .orderHash = HashOf(++hashes)});
 			const std::vector<equili::Event> events{engine.TakeEvents()};
 			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
 			return std::string{"accepted"};
@@ -242,6 +250,44 @@ namespace
 		Check(submit(std::numeric_limits<equili::Time>::max()) == "ExpiryTooFar", "the largest possible expiresAt");
 		Check(submit(0, 10'000, 5) == "FeeLimitTooLow", "FeeLimitTooLow comes before Expired");
 		Check(submit(0, 1'000'000) == "Expired", "Expired comes before InsufficientBalance");
+	}
+
+	void TestChainCancelHashes()
+	{
+		equili::MatchingEngine engine{StandardConfig()};
+		engine.AddAsset(1, "ETH", 18);
+		engine.AddAsset(2, "USDC", 6);
+		engine.AddMarket(ethUsdc);
+		engine.SetMarketStatus(1, equili::MarketStatus::Open);
+		engine.Deposit(1, AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
+		engine.TakeEvents();
+
+		const auto submit{[&](const std::uint8_t hash, const equili::Time expiresAt) // an IOC buy at 3000.00: "accepted" or the reject reason
+		{
+			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Ioc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = expiresAt, .orderHash = HashOf(hash)});
+			const std::vector<equili::Event> events{engine.TakeEvents()};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			return std::string{"accepted"};
+		}};
+		const auto chainCancel{[&](const equili::ChainEventId id, const std::uint8_t hash, const equili::Time expiresAt) // the cancelled order id, or 0
+		{
+			engine.ChainCancel(id, AddressOf(1), HashOf(hash), expiresAt);
+			const std::vector<equili::Event> events{engine.TakeEvents()};
+			const auto* applied{std::get_if<equili::ChainCancelApplied>(&events.back())};
+			return applied == nullptr ? equili::OrderId{999} : applied->cancelledOrderId;
+		}};
+
+		Check(chainCancel(2, 1, 500'000) == 0, "a chain cancel of a hash the engine has never seen");
+		Check(submit(1, 400'000) == "DuplicateOrder", "that hash is blocked from then on");
+
+		Check(submit(2, 200'000) == "accepted", "an order whose hash stays seen until 200000");
+		Check(chainCancel(3, 2, 100'000) == 0, "a chain cancel with an earlier expiry than the order's");
+		engine.AdvanceTime(150'000);
+		engine.TakeEvents();
+		Check(submit(2, 300'000) == "DuplicateOrder", "the later expiry, 200000, is the one kept");
+		engine.AdvanceTime(200'000);
+		engine.TakeEvents();
+		Check(submit(2, 300'000) == "accepted", "at time 200000 the hash is dropped");
 	}
 
 	void TestWithdraw()
@@ -339,6 +385,7 @@ int main()
 	TestAddMarket();
 	TestMarketStatus();
 	TestOrderExpiry();
+	TestChainCancelHashes();
 	TestWithdraw();
 	TestCancelAll();
 	TestFatal();

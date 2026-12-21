@@ -18,5 +18,7 @@ namespace equili
 		Address takerAccount{};
 		Amount makerFee{};
 		Amount takerFee{};
+		Hash makerOrderHash{};
+		Hash takerOrderHash{};
 	};
 }

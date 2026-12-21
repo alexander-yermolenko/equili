@@ -47,6 +47,7 @@ namespace equili
 		FeeLimitTooHigh,
 		Expired,
 		ExpiryTooFar,
+		DuplicateOrder,
 		InsufficientBalance,
 		PostOnlyWouldTake,
 		FokNotFillable,
@@ -64,6 +65,7 @@ namespace equili
 		Expired,
 		IocRemainderCancelled,
 		SelfTradePrevented,
+		ChainCancelled,
 		ForcedExit
 	};
 

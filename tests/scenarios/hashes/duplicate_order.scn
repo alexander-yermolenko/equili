@@ -1,0 +1,45 @@
+scenario "A signed order can be accepted only once"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B ETH 1
+expect  deposit B ETH 1
+
+time    1000
+
+order   A buy 3000.00 1.0 gtc expires=200000 as=a1 cid=7 # hash "a1", seen until 201000
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+
+# the same hash again, even on a different order, is a duplicate
+order   A buy 2900.00 0.5 gtc hash=a1 as=copy
+expect  rejected copy DuplicateOrder
+
+# a filled order's hash stays seen too
+order   B sell 3000.00 1.0 ioc as=b1
+expect  accepted b1
+expect  trade 3000.00 1.0 maker=a1 taker=b1 maker-fee=0 taker-fee=3
+expect  done a1 Filled filled=1.0
+expect  done b1 Filled filled=1.0
+order   A buy 3000.00 1.0 gtc hash=a1 as=again
+expect  rejected again DuplicateOrder
+
+# a rejected order never enters seen hashes, so the same signed order can come back once it can pass
+order   A buy 3000.00 5.0 gtc as=big # needs 15015 USDC, A has 7000
+expect  rejected big InsufficientBalance
+deposit A USDC 10000
+expect  deposit A USDC 10000
+order   A buy 3000.00 5.0 gtc hash=big as=big2
+expect  accepted big2
+expect  rested big2 3000.00 5.0
+
+# expiry is checked before duplicates
+order   A buy 3000.00 1.0 gtc hash=a1 expires=0 as=late
+expect  rejected late Expired
+
+# once time reaches its expiresAt, a hash is forgotten
+time    201000
+order   A buy 2000.00 0.5 gtc hash=a1 expires=100000 as=later
+expect  accepted later
+expect  rested later 2000.00 0.5

@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace equili
@@ -31,6 +32,8 @@ namespace equili
 		Quantity quantity{};
 		Bps maxFeeBps{};
 		Time expiresAt{};
+		Hash orderHash{};
+		std::uint64_t clientOrderId{};
 	};
 
 	struct WithdrawRequest
@@ -51,6 +54,7 @@ namespace equili
 		void SetMarketStatus(MarketId, MarketStatus);
 		void AdvanceTime(Time);
 		void Deposit(ChainEventId, const Address&, AssetId, Amount);
+		void ChainCancel(ChainEventId, const Address&, const Hash&, Time);
 		void ChainWithdraw(ChainEventId, const Address&, AssetId, Amount);
 		void Submit(const NewOrder&);
 		void Cancel(const Address&, OrderId);
@@ -85,12 +89,15 @@ namespace equili
 		void Remove(Market&, const Order&, DoneReason);
 		std::uint32_t RemoveAll(const Address&, MarketId, DoneReason);
 		void CheckChainEvent(ChainEventId);
+		void RememberHash(const Hash&, Time);
 
 		EngineConfig config{};
 		Time now{};
 		std::map<AssetId, Asset> assets{};
 		std::map<MarketId, Market> markets{};
 		std::set<Expiry> expiryQueue{};
+		std::map<Hash, Time> seenHashes{};
+		std::set<std::pair<Time, Hash>> seenByExpiry{};
 		Ledger ledger{};
 		OrderId nextOrderId{1};
 		TradeId nextTradeId{1};

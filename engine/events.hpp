@@ -52,12 +52,16 @@ namespace equili
 		Quantity quantity{};
 		Bps maxFeeBps{};
 		Time expiresAt{};
+		Hash orderHash{};
+		std::uint64_t clientOrderId{};
 	};
 
 	struct OrderRejected
 	{
 		Address account{};
 		MarketId marketId{};
+		Hash orderHash{};
+		std::uint64_t clientOrderId{};
 		RejectReason reason{};
 	};
 
@@ -85,6 +89,14 @@ namespace equili
 		RejectReason reason{};
 	};
 
+	struct ChainCancelApplied
+	{
+		ChainEventId chainEventId{};
+		Address account{};
+		Hash orderHash{};
+		OrderId cancelledOrderId{};
+	};
+
 	struct CancelAllDone
 	{
 		Address account{};
@@ -110,7 +122,7 @@ namespace equili
 		RejectReason reason{};
 	};
 
-	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, WithdrawalApproved, WithdrawalRejected>;
+	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, ChainCancelApplied, WithdrawalApproved, WithdrawalRejected>;
 
 	const char* Name(RejectReason);
 	const char* Name(DoneReason);

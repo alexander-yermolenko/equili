@@ -1,0 +1,59 @@
+scenario "A chain cancel removes the account's order with that hash and blocks the hash"
+fixture standard
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B ETH 1
+expect  deposit B ETH 1
+deposit B BTC 1
+expect  deposit B BTC 1
+
+order   A buy 3000.00 1.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+order   A buy 2900.00 1.0 gtc as=a2
+expect  accepted a2
+expect  rested a2 2900.00 1.0
+
+# a partly filled order: the cancel returns what is still locked
+order   B sell 3000.00 0.4 ioc as=b1
+expect  accepted b1
+expect  trade 3000.00 0.4 maker=a1 taker=b1 maker-fee=0 taker-fee=1.2
+expect  done b1 Filled filled=0.4
+chain-cancel A a1
+expect  done a1 ChainCancelled filled=0.4
+expect  chain-cancel A a1
+assert  balance A USDC available=5897.1 locked=2902.9
+
+# the hash is blocked, so the same signed order can't come back
+order   A buy 3000.00 0.6 gtc hash=a1 as=retry
+expect  rejected retry DuplicateOrder
+
+# a sell order in the other market works the same way
+order   B sell 60000.00 0.1 gtc market=BTC/USDC as=b2
+expect  accepted b2
+expect  rested b2 60000.00 0.1
+chain-cancel B b2
+expect  done b2 ChainCancelled filled=0
+expect  chain-cancel B b2
+assert  empty BTC/USDC ask
+assert  balance B BTC available=1 locked=0
+
+# the event names an account, and only that account's order is cancelled
+chain-cancel B a2
+expect  chain-cancel B none
+assert  level ETH/USDC bid 2900.00 qty=1.0 orders=1
+
+# a halted market doesn't stop a chain cancel
+halt    ETH/USDC
+expect  market-status ETH/USDC Halted
+chain-cancel A a2
+expect  done a2 ChainCancelled filled=0
+expect  chain-cancel A a2
+
+# with no order left for that hash, the event still arrives, with none
+chain-cancel A a2
+expect  chain-cancel A none
+
+assert  balance A USDC available=8800 locked=0
+assert  empty ETH/USDC bid
