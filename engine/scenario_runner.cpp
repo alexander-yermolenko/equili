@@ -303,7 +303,7 @@ namespace
 			equili::Address fee{};
 			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
 			accountLabels[fee] = "FEE";
-			engine.emplace(equili::EngineConfig{.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000}); // spec 4.4
+			engine.emplace(equili::EngineConfig{.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}); // spec 4.4
 			engine->AddAsset(1, "ETH", 18);
 			engine->AddAsset(2, "USDC", 6);
 			engine->AddAsset(3, "BTC", 8);
@@ -648,16 +648,19 @@ namespace
 			if (engine->Balances().Total(asset.id) != deposited[asset.id] - withdrawn[asset.id]) throw std::runtime_error{"conservation is broken for " + symbol};
 		}
 		std::map<std::pair<equili::Address, equili::AssetId>, equili::Amount> inOrders{}; // spec 10.2: locks match the resting orders
+		std::map<equili::Address, std::uint32_t> resting{}; // and the engine's open-order counts match them too
 		for (const auto& [symbol, market] : marketTable)
 		{
 			engine->Book(market.id)->ForEachOrder(equili::Side::Buy, [&](const equili::Order& order)
 			{
 				inOrders[{order.account, market.quoteAsset}] += equili::BuyLock(market, order.price, order.remaining, order.maxFeeBps);
+				++resting[order.account];
 				return true;
 			});
 			engine->Book(market.id)->ForEachOrder(equili::Side::Sell, [&](const equili::Order& order)
 			{
 				inOrders[{order.account, market.baseAsset}] += equili::BaseAmount(market, order.remaining);
+				++resting[order.account];
 				return true;
 			});
 		}
@@ -667,6 +670,7 @@ namespace
 			{
 				if (engine->Balances().Get(address, asset.id).locked != inOrders[{address, asset.id}]) throw std::runtime_error{"the " + symbol + " locks of " + label + " don't match its orders"};
 			}
+			if (engine->OpenOrders(address) != resting[address]) throw std::runtime_error{"the open-order count of " + label + " doesn't match its orders"};
 		}
 	}
 

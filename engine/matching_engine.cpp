@@ -78,7 +78,7 @@ namespace equili
 
 	MatchingEngine::MatchingEngine(const EngineConfig& engineConfig) : config{engineConfig}
 	{
-		if (config.expiryMarginMs < 0 || config.maxOrderLifetimeMs < 1) Fatal("Init needs expiryMarginMs >= 0 and maxOrderLifetimeMs >= 1");
+		if (config.expiryMarginMs < 0 || config.maxOrderLifetimeMs < 1 || config.maxOpenOrders < 1) Fatal("Init needs expiryMarginMs >= 0, maxOrderLifetimeMs >= 1 and maxOpenOrders >= 1");
 	}
 
 	void MatchingEngine::AddAsset(const AssetId id, const std::string& symbol, const std::uint8_t decimals)
@@ -176,6 +176,8 @@ namespace equili
 		if (taker.expiresAt <= now || taker.expiresAt - now <= config.expiryMarginMs) return Reject(request, RejectReason::Expired);
 		if (taker.expiresAt - now > config.maxOrderLifetimeMs) return Reject(request, RejectReason::ExpiryTooFar);
 		if (seenHashes.contains(taker.orderHash)) return Reject(request, RejectReason::DuplicateOrder);
+		const bool mayRest{request.timeInForce == TimeInForce::Gtc || request.timeInForce == TimeInForce::PostOnly};
+		if (mayRest && OpenOrders(taker.account) >= config.maxOpenOrders) return Reject(request, RejectReason::TooManyOpenOrders);
 		const Amount lock{LockRequirement(market, taker)};
 		if (ledger.Get(taker.account, lockAsset).available < lock) return Reject(request, RejectReason::InsufficientBalance);
 		if (request.timeInForce == TimeInForce::PostOnly)
@@ -239,7 +241,7 @@ namespace equili
 			if (makerAfter.remaining == 0)
 			{
 				events.push_back(OrderDone{.orderId = maker->id, .account = maker->account, .marketId = market.id, .reason = DoneReason::Filled, .filled = maker->quantity, .remaining = 0});
-				expiryQueue.erase(ExpiryOf(market.id, *maker));
+				Untrack(market.id, *maker);
 			}
 			taker.remaining -= quantity;
 			book.FillBest(makerSide, quantity);
@@ -249,7 +251,7 @@ namespace equili
 		if (rests)
 		{
 			book.Add(taker);
-			expiryQueue.insert(ExpiryOf(market.id, taker));
+			Track(market.id, taker);
 			events.push_back(OrderRested{.orderId = taker.id, .price = taker.price, .remaining = taker.remaining});
 		}
 		else
@@ -335,6 +337,12 @@ namespace equili
 		return ledger;
 	}
 
+	std::uint32_t MatchingEngine::OpenOrders(const Address& account) const
+	{
+		const auto found{openOrders.find(account)};
+		return found == openOrders.end() ? 0 : found->second;
+	}
+
 	void MatchingEngine::Settle(const MarketConfig& market, const Trade& trade)
 	{
 		const bool takerBuys{trade.takerSide == Side::Buy};
@@ -356,6 +364,19 @@ namespace equili
 		return Expiry{.at = order.expiresAt - config.expiryMarginMs, .orderId = order.id, .marketId = marketId};
 	}
 
+	void MatchingEngine::Track(const MarketId marketId, const Order& order)
+	{
+		expiryQueue.insert(ExpiryOf(marketId, order));
+		++openOrders[order.account];
+	}
+
+	void MatchingEngine::Untrack(const MarketId marketId, const Order& order)
+	{
+		expiryQueue.erase(ExpiryOf(marketId, order));
+		std::uint32_t& open{openOrders.at(order.account)};
+		if (--open == 0) openOrders.erase(order.account);
+	}
+
 	void MatchingEngine::Remove(Market& market, const Order& order, const DoneReason reason)
 	{
 		const OrderId id{order.id};
@@ -363,7 +384,7 @@ namespace equili
 		const AssetId asset{LockAsset(market.config, order.side)};
 		const Amount lock{LockRequirement(market.config, order)};
 		events.push_back(OrderDone{.orderId = id, .account = account, .marketId = market.config.id, .reason = reason, .filled = order.quantity - order.remaining, .remaining = order.remaining});
-		expiryQueue.erase(ExpiryOf(market.config.id, order));
+		Untrack(market.config.id, order);
 		market.book.Cancel(id);
 		ledger.Unlock(account, asset, lock);
 	}

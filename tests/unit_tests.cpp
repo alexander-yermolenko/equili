@@ -47,7 +47,7 @@ namespace
 	{
 		equili::Address fee{};
 		fee.fill(0xFF);
-		return {.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000};
+		return {.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000};
 	}
 
 	constexpr equili::MarketConfig ethUsdc // the standard ETH/USDC market (spec 4.4)
@@ -290,6 +290,70 @@ namespace
 		Check(submit(2, 300'000) == "accepted", "at time 200000 the hash is dropped");
 	}
 
+	void TestOpenOrderLimit()
+	{
+		equili::EngineConfig config{StandardConfig()};
+		config.maxOpenOrders = 2;
+		equili::MatchingEngine engine{config};
+		equili::MarketConfig btcUsdc{ethUsdc};
+		btcUsdc.id = 2;
+		btcUsdc.baseAsset = 3;
+		btcUsdc.lotSize = equili::Pow10(4);
+		engine.AddAsset(1, "ETH", 18);
+		engine.AddAsset(2, "USDC", 6);
+		engine.AddAsset(3, "BTC", 8);
+		engine.AddMarket(ethUsdc);
+		engine.AddMarket(btcUsdc);
+		engine.SetMarketStatus(1, equili::MarketStatus::Open);
+		engine.SetMarketStatus(2, equili::MarketStatus::Open);
+		engine.Deposit(1, AddressOf(1), 2, equili::Pow10(11)); // A: 100,000 USDC
+		engine.Deposit(2, AddressOf(2), 1, equili::Pow10(19)); // B: 10 ETH
+		engine.TakeEvents();
+
+		const equili::Side buy{equili::Side::Buy};
+		const equili::Side sell{equili::Side::Sell};
+		const equili::TimeInForce gtc{equili::TimeInForce::Gtc};
+		const equili::TimeInForce ioc{equili::TimeInForce::Ioc};
+		equili::Time time{};
+		std::uint8_t hashes{};
+		equili::OrderId lastAccepted{};
+		const auto submit{[&](const std::uint8_t account, const equili::MarketId market, const equili::Side side, const equili::TimeInForce timeInForce, const equili::Price price, const equili::Quantity quantity = 10'000, const std::uint8_t hash = 0) // "accepted" or the reject reason
+		{
+			engine.Submit({.account = AddressOf(account), .marketId = market, .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity, .maxFeeBps = 10, .expiresAt = time + 86'400'000, .orderHash = HashOf(hash == 0 ? ++hashes : hash)});
+			const std::vector<equili::Event> events{engine.TakeEvents()};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			lastAccepted = std::get<equili::OrderAccepted>(events.front()).orderId;
+			return std::string{"accepted"};
+		}};
+
+		Check(submit(1, 1, buy, gtc, 290'000) == "accepted", "a first resting order");
+		Check(submit(1, 2, buy, gtc, 290'000) == "accepted", "a second one, in the other market");
+		Check(engine.OpenOrders(AddressOf(1)) == 2, "two open orders");
+		Check(submit(1, 1, buy, gtc, 290'000) == "TooManyOpenOrders", "a third, because the limit counts all markets together");
+		Check(submit(1, 1, buy, equili::TimeInForce::PostOnly, 290'000) == "TooManyOpenOrders", "PostOnly counts too");
+		Check(submit(1, 1, buy, ioc, 290'000) == "accepted", "Ioc never rests, so it isn't limited");
+		Check(submit(1, 1, buy, equili::TimeInForce::Fok, 290'000) == "FokNotFillable", "neither is Fok, which fails later for its own reason");
+		Check(submit(1, 1, buy, gtc, 290'000, 10'000, 1) == "DuplicateOrder", "DuplicateOrder comes before TooManyOpenOrders");
+		Check(submit(1, 1, buy, gtc, 290'000, 10'000'000) == "TooManyOpenOrders", "TooManyOpenOrders comes before InsufficientBalance");
+
+		Check(submit(2, 1, sell, gtc, 300'000) == "accepted", "another account has its own count");
+		Check(submit(1, 1, buy, gtc, 300'000) == "TooManyOpenOrders", "a Gtc order that would fill completely is still checked");
+		Check(submit(1, 1, buy, ioc, 300'000) == "accepted", "the same order as Ioc fills B's ask");
+
+		Check(submit(2, 1, sell, ioc, 290'000) == "accepted", "B fills A's first order");
+		Check(submit(1, 1, buy, gtc, 280'000) == "accepted", "so a filled order frees its slot");
+		Check(submit(1, 1, buy, gtc, 280'000) == "TooManyOpenOrders", "and only one slot");
+		engine.Cancel(AddressOf(1), lastAccepted);
+		engine.TakeEvents();
+		Check(submit(1, 1, buy, gtc, 280'000) == "accepted", "a cancelled order frees its slot");
+
+		time = 86'340'000; // the effective expiry of both of A's resting orders
+		engine.AdvanceTime(time);
+		engine.TakeEvents();
+		Check(engine.OpenOrders(AddressOf(1)) == 0, "expired orders free their slots");
+		Check(submit(1, 1, buy, gtc, 280'000) == "accepted" && submit(1, 2, buy, gtc, 280'000) == "accepted", "so two orders fit again");
+	}
+
 	void TestWithdraw()
 	{
 		equili::MatchingEngine engine{StandardConfig()};
@@ -342,6 +406,12 @@ namespace
 		}, "Init with maxOrderLifetimeMs 0");
 		ExpectFatal([]
 		{
+			equili::EngineConfig config{StandardConfig()};
+			config.maxOpenOrders = 0;
+			const equili::MatchingEngine engine{config};
+		}, "Init with maxOpenOrders 0");
+		ExpectFatal([]
+		{
 			equili::MatchingEngine engine{StandardConfig()};
 			engine.AdvanceTime(1'000);
 			engine.AdvanceTime(999);
@@ -386,6 +456,7 @@ int main()
 	TestMarketStatus();
 	TestOrderExpiry();
 	TestChainCancelHashes();
+	TestOpenOrderLimit();
 	TestWithdraw();
 	TestCancelAll();
 	TestFatal();

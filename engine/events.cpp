@@ -19,6 +19,7 @@ namespace equili
 			case RejectReason::Expired: return "Expired";
 			case RejectReason::ExpiryTooFar: return "ExpiryTooFar";
 			case RejectReason::DuplicateOrder: return "DuplicateOrder";
+			case RejectReason::TooManyOpenOrders: return "TooManyOpenOrders";
 			case RejectReason::InsufficientBalance: return "InsufficientBalance";
 			case RejectReason::PostOnlyWouldTake: return "PostOnlyWouldTake";
 			case RejectReason::FokNotFillable: return "FokNotFillable";

@@ -20,6 +20,7 @@ namespace equili
 		Address feeAccount{};
 		Time expiryMarginMs{};
 		Time maxOrderLifetimeMs{};
+		std::uint32_t maxOpenOrders{};
 	};
 
 	struct NewOrder
@@ -62,6 +63,7 @@ namespace equili
 		void Withdraw(const WithdrawRequest&);
 		const OrderBook* Book(MarketId) const;
 		const Ledger& Balances() const;
+		std::uint32_t OpenOrders(const Address&) const;
 		std::vector<Event> TakeEvents();
 
 	private:
@@ -86,6 +88,8 @@ namespace equili
 		void AdminReject(CommandType, RejectReason);
 		void Settle(const MarketConfig&, const Trade&);
 		Expiry ExpiryOf(MarketId, const Order&) const;
+		void Track(MarketId, const Order&);
+		void Untrack(MarketId, const Order&);
 		void Remove(Market&, const Order&, DoneReason);
 		std::uint32_t RemoveAll(const Address&, MarketId, DoneReason);
 		void CheckChainEvent(ChainEventId);
@@ -96,6 +100,7 @@ namespace equili
 		std::map<AssetId, Asset> assets{};
 		std::map<MarketId, Market> markets{};
 		std::set<Expiry> expiryQueue{};
+		std::map<Address, std::uint32_t> openOrders{};
 		std::map<Hash, Time> seenHashes{};
 		std::set<std::pair<Time, Hash>> seenByExpiry{};
 		Ledger ledger{};

@@ -48,6 +48,7 @@ namespace equili
 		Expired,
 		ExpiryTooFar,
 		DuplicateOrder,
+		TooManyOpenOrders,
 		InsufficientBalance,
 		PostOnlyWouldTake,
 		FokNotFillable,
