@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace equili
@@ -76,32 +77,52 @@ namespace equili
 		}
 	}
 
-	MatchingEngine::MatchingEngine(const EngineConfig& engineConfig) : config{engineConfig}
+	void MatchingEngine::Apply(const Command& command)
 	{
-		if (config.expiryMarginMs < 0 || config.maxOrderLifetimeMs < 1 || config.maxOpenOrders < 1) Fatal("Init needs expiryMarginMs >= 0, maxOrderLifetimeMs >= 1 and maxOpenOrders >= 1");
+		if (command.seq != lastSeq + 1) Fatal("commands must arrive in seq order, without gaps");
+		lastSeq = command.seq;
+		const bool isInit{std::holds_alternative<Init>(command.body)};
+		if (!initialized && !isInit) Fatal("the first command must be Init");
+		if (initialized && isInit) Fatal("Init can only come once");
+		initialized = true;
+
+		AdvanceTime(command.timestamp);
+		std::visit([this](const auto& body) { Handle(body); }, command.body);
 	}
 
-	void MatchingEngine::AddAsset(const AssetId id, const std::string& symbol, const std::uint8_t decimals)
+	void MatchingEngine::Handle(const Init& init)
 	{
-		const CommandType command{CommandType::AddAsset};
-		if (assets.contains(id)) return AdminReject(command, RejectReason::DuplicateAsset);
-		if (id == 0 || !ValidSymbol(symbol) || decimals > 36) return AdminReject(command, RejectReason::InvalidAsset);
+		if (init.engineVersion != EngineVersion) Fatal("Init is for a different engine version");
+		if (init.expiryMarginMs < 0 || init.maxOrderLifetimeMs < 1 || init.maxOpenOrders < 1) Fatal("Init needs expiryMarginMs >= 0, maxOrderLifetimeMs >= 1 and maxOpenOrders >= 1");
+
+		config = init;
+		ledger.Open(config.feeAccount);
+		events.push_back(Initialized{.engineVersion = init.engineVersion});
+	}
+
+	void MatchingEngine::Handle(const AddAsset& command)
+	{
+		const auto& [id, symbol, decimals]{command};
+		const CommandType type{CommandType::AddAsset};
+		if (assets.contains(id)) return AdminReject(type, RejectReason::DuplicateAsset);
+		if (id == 0 || !ValidSymbol(symbol) || decimals > 36) return AdminReject(type, RejectReason::InvalidAsset);
 
 		assets[id] = Asset{.id = id, .symbol = symbol, .decimals = decimals};
 		events.push_back(AssetAdded{.assetId = id, .symbol = symbol, .decimals = decimals});
 	}
 
-	void MatchingEngine::AddMarket(const MarketConfig& config)
+	void MatchingEngine::Handle(const AddMarket& command)
 	{
-		const CommandType command{CommandType::AddMarket};
-		if (markets.contains(config.id)) return AdminReject(command, RejectReason::DuplicateMarket);
-		if (!assets.contains(config.baseAsset) || !assets.contains(config.quoteAsset)) return AdminReject(command, RejectReason::UnknownAsset);
+		const MarketConfig& config{command.market};
+		const CommandType type{CommandType::AddMarket};
+		if (markets.contains(config.id)) return AdminReject(type, RejectReason::DuplicateMarket);
+		if (!assets.contains(config.baseAsset) || !assets.contains(config.quoteAsset)) return AdminReject(type, RejectReason::UnknownAsset);
 
 		const std::optional<Amount> k{UnitFactor(config.lotSize, config.tickSize, assets.at(config.baseAsset).decimals)};
 		const bool rangesValid{config.minQuantity >= 1 && config.minQuantity <= config.maxQuantity && config.minPrice >= 1 && config.minPrice <= config.maxPrice};
 		const bool productFits{rangesValid && static_cast<Amount>(config.maxPrice) * static_cast<Amount>(config.maxQuantity) <= Pow10(18)};
 		const bool feesValid{config.takerFeeBps <= maxAllowedFeeBps && config.makerFeeBps <= maxAllowedFeeBps};
-		if (config.id == 0 || config.baseAsset == config.quoteAsset || !k.has_value() || !rangesValid || !productFits || !feesValid) return AdminReject(command, RejectReason::InvalidMarket);
+		if (config.id == 0 || config.baseAsset == config.quoteAsset || !k.has_value() || !rangesValid || !productFits || !feesValid) return AdminReject(type, RejectReason::InvalidMarket);
 
 		Market& market{markets[config.id]};
 		market.config = config;
@@ -109,8 +130,9 @@ namespace equili
 		events.push_back(MarketAdded{.market = market.config});
 	}
 
-	void MatchingEngine::SetMarketStatus(const MarketId id, const MarketStatus status)
+	void MatchingEngine::Handle(const SetMarketStatus& command)
 	{
+		const auto& [id, status]{command};
 		const auto found{markets.find(id)};
 		if (found == markets.end()) return AdminReject(CommandType::SetMarketStatus, RejectReason::UnknownMarket);
 
@@ -118,12 +140,13 @@ namespace equili
 		events.push_back(MarketStatusChanged{.marketId = id, .status = status});
 	}
 
-	void MatchingEngine::SetMarketFees(const MarketId id, const Bps takerFeeBps, const Bps makerFeeBps)
+	void MatchingEngine::Handle(const SetMarketFees& command)
 	{
-		const CommandType command{CommandType::SetMarketFees};
+		const auto& [id, takerFeeBps, makerFeeBps]{command};
+		const CommandType type{CommandType::SetMarketFees};
 		const auto found{markets.find(id)};
-		if (found == markets.end()) return AdminReject(command, RejectReason::UnknownMarket);
-		if (takerFeeBps > maxAllowedFeeBps || makerFeeBps > maxAllowedFeeBps) return AdminReject(command, RejectReason::InvalidMarket);
+		if (found == markets.end()) return AdminReject(type, RejectReason::UnknownMarket);
+		if (takerFeeBps > maxAllowedFeeBps || makerFeeBps > maxAllowedFeeBps) return AdminReject(type, RejectReason::InvalidMarket);
 
 		found->second.config.takerFeeBps = takerFeeBps;
 		found->second.config.makerFeeBps = makerFeeBps;
@@ -149,15 +172,16 @@ namespace equili
 		}
 	}
 
-	void MatchingEngine::Deposit(const ChainEventId chainEventId, const Address& account, const AssetId asset, const Amount amount)
+	void MatchingEngine::Handle(const Deposit& command)
 	{
+		const auto& [chainEventId, account, asset, amount]{command};
 		CheckChainEvent(chainEventId);
 		if (!assets.contains(asset) || amount == 0) Fatal("a deposit must be of a listed asset and more than 0");
 		ledger.Credit(account, asset, amount);
 		events.push_back(DepositCredited{.chainEventId = chainEventId, .account = account, .asset = asset, .amount = amount});
 	}
 
-	void MatchingEngine::Submit(const NewOrder& request)
+	void MatchingEngine::Handle(const NewOrder& request)
 	{
 		const auto found{markets.find(request.marketId)};
 		if (found == markets.end()) return Reject(request, RejectReason::UnknownMarket);
@@ -278,8 +302,9 @@ namespace equili
 		ledger.Unlock(taker.account, lockAsset, takerLocked - keep);
 	}
 
-	void MatchingEngine::Cancel(const Address& account, const OrderId id)
+	void MatchingEngine::Handle(const CancelOrder& command)
 	{
+		const auto& [account, id]{command};
 		for (auto& [marketId, market] : markets)
 		{
 			const Order* order{market.book.Find(id)};
@@ -292,8 +317,9 @@ namespace equili
 		events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
 	}
 
-	void MatchingEngine::ChainCancel(const ChainEventId chainEventId, const Address& account, const Hash& orderHash, const Time expiresAt)
+	void MatchingEngine::Handle(const ChainCancel& command)
 	{
+		const auto& [chainEventId, account, orderHash, expiresAt]{command};
 		CheckChainEvent(chainEventId);
 		RememberHash(orderHash, expiresAt);
 
@@ -310,8 +336,9 @@ namespace equili
 		events.push_back(ChainCancelApplied{.chainEventId = chainEventId, .account = account, .orderHash = orderHash, .cancelledOrderId = cancelledId});
 	}
 
-	void MatchingEngine::ChainWithdraw(const ChainEventId chainEventId, const Address& account, const AssetId asset, const Amount amount)
+	void MatchingEngine::Handle(const ChainWithdrawal& command)
 	{
+		const auto& [chainEventId, account, asset, amount]{command};
 		CheckChainEvent(chainEventId);
 		if (!assets.contains(asset)) Fatal("a chain withdrawal must be of a listed asset");
 
@@ -321,13 +348,14 @@ namespace equili
 		events.push_back(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = account, .asset = asset, .amount = approved, .forced = true});
 	}
 
-	void MatchingEngine::CancelAll(const Address& account, const MarketId marketId)
+	void MatchingEngine::Handle(const CancelAll& command)
 	{
+		const auto& [account, marketId]{command};
 		const std::uint32_t count{RemoveAll(account, marketId, DoneReason::Cancelled)};
 		events.push_back(CancelAllDone{.account = account, .marketId = marketId, .cancelledCount = count});
 	}
 
-	void MatchingEngine::Withdraw(const WithdrawRequest& request)
+	void MatchingEngine::Handle(const WithdrawRequest& request)
 	{
 		if (!ledger.HasAccount(request.account)) return Reject(request, RejectReason::UnknownAccount);
 		if (!assets.contains(request.asset)) return Reject(request, RejectReason::UnknownAsset);
@@ -336,6 +364,10 @@ namespace equili
 
 		ledger.Debit(request.account, request.asset, request.amount);
 		events.push_back(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = request.account, .asset = request.asset, .amount = request.amount, .forced = false});
+	}
+
+	void MatchingEngine::Handle(const TimeAdvance&)
+	{
 	}
 
 	const OrderBook* MatchingEngine::Book(const MarketId id) const

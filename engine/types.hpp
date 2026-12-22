@@ -6,6 +6,8 @@
 
 namespace equili
 {
+	constexpr std::uint32_t EngineVersion{1};
+
 	using Price = std::int64_t;
 	using Quantity = std::int64_t;
 	using Amount = unsigned __int128;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "commands.hpp"
 #include "events.hpp"
 #include "ledger.hpp"
 #include "order_book.hpp"
@@ -9,59 +10,15 @@
 #include <cstdint>
 #include <map>
 #include <set>
-#include <string>
 #include <utility>
 #include <vector>
 
 namespace equili
 {
-	struct EngineConfig
-	{
-		Address feeAccount{};
-		Time expiryMarginMs{};
-		Time maxOrderLifetimeMs{};
-		std::uint32_t maxOpenOrders{};
-	};
-
-	struct NewOrder
-	{
-		Address account{};
-		MarketId marketId{};
-		Side side{};
-		TimeInForce timeInForce{};
-		Price price{};
-		Quantity quantity{};
-		Bps maxFeeBps{};
-		Time expiresAt{};
-		Hash orderHash{};
-		std::uint64_t clientOrderId{};
-	};
-
-	struct WithdrawRequest
-	{
-		Address account{};
-		AssetId asset{};
-		Amount amount{};
-		std::uint64_t requestId{};
-	};
-
 	class MatchingEngine
 	{
 	public:
-		explicit MatchingEngine(const EngineConfig&);
-
-		void AddAsset(AssetId, const std::string&, std::uint8_t);
-		void AddMarket(const MarketConfig&);
-		void SetMarketStatus(MarketId, MarketStatus);
-		void SetMarketFees(MarketId, Bps, Bps);
-		void AdvanceTime(Time);
-		void Deposit(ChainEventId, const Address&, AssetId, Amount);
-		void ChainCancel(ChainEventId, const Address&, const Hash&, Time);
-		void ChainWithdraw(ChainEventId, const Address&, AssetId, Amount);
-		void Submit(const NewOrder&);
-		void Cancel(const Address&, OrderId);
-		void CancelAll(const Address&, MarketId);
-		void Withdraw(const WithdrawRequest&);
+		void Apply(const Command&);
 		const OrderBook* Book(MarketId) const;
 		const Ledger& Balances() const;
 		std::uint32_t OpenOrders(const Address&) const;
@@ -84,6 +41,20 @@ namespace equili
 			auto operator<=>(const Expiry&) const = default;
 		};
 
+		void Handle(const Init&);
+		void Handle(const AddAsset&);
+		void Handle(const AddMarket&);
+		void Handle(const SetMarketStatus&);
+		void Handle(const SetMarketFees&);
+		void Handle(const Deposit&);
+		void Handle(const ChainCancel&);
+		void Handle(const ChainWithdrawal&);
+		void Handle(const NewOrder&);
+		void Handle(const CancelOrder&);
+		void Handle(const CancelAll&);
+		void Handle(const WithdrawRequest&);
+		void Handle(const TimeAdvance&);
+		void AdvanceTime(Time);
 		void Reject(const NewOrder&, RejectReason);
 		void Reject(const WithdrawRequest&, RejectReason);
 		void AdminReject(CommandType, RejectReason);
@@ -96,7 +67,9 @@ namespace equili
 		void CheckChainEvent(ChainEventId);
 		void RememberHash(const Hash&, Time);
 
-		EngineConfig config{};
+		Init config{};
+		bool initialized{};
+		std::uint64_t lastSeq{};
 		Time now{};
 		std::map<AssetId, Asset> assets{};
 		std::map<MarketId, Market> markets{};

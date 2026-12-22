@@ -3,6 +3,11 @@
 
 namespace equili
 {
+	void Ledger::Open(const Address& account)
+	{
+		accounts.try_emplace(account);
+	}
+
 	void Ledger::Credit(const Address& account, const AssetId asset, const Amount amount)
 	{
 		accounts[account][asset].available += amount;

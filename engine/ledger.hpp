@@ -15,6 +15,7 @@ namespace equili
 	class Ledger
 	{
 	public:
+		void Open(const Address&);
 		void Credit(const Address&, AssetId, Amount);
 		void Debit(const Address&, AssetId, Amount);
 		bool Lock(const Address&, AssetId, Amount);

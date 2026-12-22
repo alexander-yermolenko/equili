@@ -43,12 +43,56 @@ namespace
 		return hash;
 	}
 
-	equili::EngineConfig StandardConfig() // the Init of the standard fixture (spec 4.4)
+	equili::Address FeeAccount()
 	{
 		equili::Address fee{};
 		fee.fill(0xFF);
-		return {.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000};
+		return fee;
 	}
+
+	equili::Init StandardInit() // the Init of the standard fixture (spec 4.4)
+	{
+		return {.engineVersion = equili::EngineVersion, .feeAccount = FeeAccount(), .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000};
+	}
+
+	class TestEngine // one call per command, like the engine had before Apply: each call sends a command with the next seq
+	{
+	public:
+		explicit TestEngine(const equili::Init& init = StandardInit())
+		{
+			Send(init);
+			engine.TakeEvents(); // Initialized, which the tests don't look at
+		}
+
+		void AddAsset(const equili::AssetId id, const std::string& symbol, const std::uint8_t decimals) { Send(equili::AddAsset{.assetId = id, .symbol = symbol, .decimals = decimals}); }
+		void AddMarket(const equili::MarketConfig& config) { Send(equili::AddMarket{.market = config}); }
+		void SetMarketStatus(const equili::MarketId id, const equili::MarketStatus status) { Send(equili::SetMarketStatus{.marketId = id, .status = status}); }
+		void SetMarketFees(const equili::MarketId id, const equili::Bps taker, const equili::Bps maker) { Send(equili::SetMarketFees{.marketId = id, .takerFeeBps = taker, .makerFeeBps = maker}); }
+		void Deposit(const equili::ChainEventId id, const equili::Address& account, const equili::AssetId asset, const equili::Amount amount) { Send(equili::Deposit{.chainEventId = id, .account = account, .asset = asset, .amount = amount}); }
+		void ChainCancel(const equili::ChainEventId id, const equili::Address& account, const equili::Hash& hash, const equili::Time expiresAt) { Send(equili::ChainCancel{.chainEventId = id, .account = account, .orderHash = hash, .expiresAt = expiresAt}); }
+		void ChainWithdraw(const equili::ChainEventId id, const equili::Address& account, const equili::AssetId asset, const equili::Amount amount) { Send(equili::ChainWithdrawal{.chainEventId = id, .account = account, .asset = asset, .amount = amount}); }
+		void Submit(const equili::NewOrder& order) { Send(order); }
+		void Cancel(const equili::Address& account, const equili::OrderId id) { Send(equili::CancelOrder{.account = account, .orderId = id}); }
+		void CancelAll(const equili::Address& account, const equili::MarketId marketId) { Send(equili::CancelAll{.account = account, .marketId = marketId}); }
+		void Withdraw(const equili::WithdrawRequest& request) { Send(request); }
+		void AdvanceTime(const equili::Time time)
+		{
+			now = time;
+			Send(equili::TimeAdvance{});
+		}
+
+		std::vector<equili::Event> TakeEvents() { return engine.TakeEvents(); }
+		const equili::OrderBook* Book(const equili::MarketId id) const { return engine.Book(id); }
+		const equili::Ledger& Balances() const { return engine.Balances(); }
+		std::uint32_t OpenOrders(const equili::Address& account) const { return engine.OpenOrders(account); }
+
+	private:
+		void Send(const equili::CommandBody& body) { engine.Apply({.seq = ++seq, .timestamp = now, .body = body}); }
+
+		equili::MatchingEngine engine{};
+		std::uint64_t seq{};
+		equili::Time now{};
+	};
 
 	constexpr equili::MarketConfig ethUsdc // the standard ETH/USDC market (spec 4.4)
 	{
@@ -84,7 +128,7 @@ namespace
 		return "another event";
 	}
 
-	void Expect(equili::MatchingEngine& engine, const std::string& expected, const std::string& what)
+	void Expect(TestEngine& engine, const std::string& expected, const std::string& what)
 	{
 		const std::string actual{Describe(engine.TakeEvents())};
 		Check(actual == expected, what + ": expected " + expected + ", got " + actual);
@@ -127,7 +171,7 @@ namespace
 
 	void TestAddAsset()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(1, "ETH", 18);
 		Expect(engine, "AssetAdded ETH", "a valid asset");
 		engine.AddAsset(1, "WETH", 18);
@@ -150,7 +194,7 @@ namespace
 
 	void TestAddMarket()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.TakeEvents();
@@ -189,7 +233,7 @@ namespace
 
 	void TestMarketStatus()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
@@ -223,7 +267,7 @@ namespace
 
 	void TestMarketFees()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
@@ -258,7 +302,7 @@ namespace
 
 	void TestOrderExpiry()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
@@ -290,7 +334,7 @@ namespace
 
 	void TestChainCancelHashes()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(1, "ETH", 18);
 		engine.AddAsset(2, "USDC", 6);
 		engine.AddMarket(ethUsdc);
@@ -328,9 +372,9 @@ namespace
 
 	void TestOpenOrderLimit()
 	{
-		equili::EngineConfig config{StandardConfig()};
+		equili::Init config{StandardInit()};
 		config.maxOpenOrders = 2;
-		equili::MatchingEngine engine{config};
+		TestEngine engine{config};
 		equili::MarketConfig btcUsdc{ethUsdc};
 		btcUsdc.id = 2;
 		btcUsdc.baseAsset = 3;
@@ -392,7 +436,7 @@ namespace
 
 	void TestWithdraw()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.AddAsset(2, "USDC", 6);
 		engine.Deposit(1, AddressOf(1), 2, 5'000'000); // 5 USDC
 		engine.TakeEvents();
@@ -419,39 +463,84 @@ namespace
 
 	void TestCancelAll()
 	{
-		equili::MatchingEngine engine{StandardConfig()};
+		TestEngine engine{};
 		engine.CancelAll(AddressOf(1), 77);
 		const std::vector<equili::Event> events{engine.TakeEvents()};
 		const auto* done{events.size() == 1 ? std::get_if<equili::CancelAllDone>(&events.front()) : nullptr};
 		Check(done != nullptr && done->marketId == 77 && done->cancelledCount == 0, "CancelAll is never rejected, not even for a market that doesn't exist");
 	}
 
+	void TestCommands()
+	{
+		equili::MatchingEngine engine{};
+		engine.Apply({.seq = 1, .timestamp = 0, .body = StandardInit()});
+		const std::vector<equili::Event> events{engine.TakeEvents()};
+		const auto* initialized{events.size() == 1 ? std::get_if<equili::Initialized>(&events.front()) : nullptr};
+		Check(initialized != nullptr && initialized->engineVersion == equili::EngineVersion, "Init emits Initialized with the engine version");
+		Check(engine.Balances().HasAccount(FeeAccount()), "Init creates the fee account");
+
+		engine.Apply({.seq = 2, .timestamp = 0, .body = equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}});
+		engine.Apply({.seq = 3, .timestamp = 5'000, .body = equili::WithdrawRequest{.account = FeeAccount(), .asset = 2, .amount = 1}});
+		const std::vector<equili::Event> withdrawal{engine.TakeEvents()};
+		const auto* rejected{withdrawal.size() == 2 ? std::get_if<equili::WithdrawalRejected>(&withdrawal.back()) : nullptr};
+		Check(rejected != nullptr && rejected->reason == equili::RejectReason::InsufficientBalance, "so the fee account is known before it earns anything");
+	}
+
 	void TestFatal()
 	{
 		ExpectFatal([]
 		{
-			equili::EngineConfig config{StandardConfig()};
+			equili::Init config{StandardInit()};
 			config.expiryMarginMs = -1;
-			const equili::MatchingEngine engine{config};
+			const TestEngine engine{config};
 		}, "Init with a negative expiryMarginMs");
 		ExpectFatal([]
 		{
-			equili::EngineConfig config{StandardConfig()};
+			equili::Init config{StandardInit()};
 			config.maxOrderLifetimeMs = 0;
-			const equili::MatchingEngine engine{config};
+			const TestEngine engine{config};
 		}, "Init with maxOrderLifetimeMs 0");
 		ExpectFatal([]
 		{
-			equili::EngineConfig config{StandardConfig()};
+			equili::Init config{StandardInit()};
 			config.maxOpenOrders = 0;
-			const equili::MatchingEngine engine{config};
+			const TestEngine engine{config};
 		}, "Init with maxOpenOrders 0");
 		ExpectFatal([]
 		{
-			equili::MatchingEngine engine{StandardConfig()};
+			TestEngine engine{};
 			engine.AdvanceTime(1'000);
 			engine.AdvanceTime(999);
 		}, "time going backwards");
+		ExpectFatal([]
+		{
+			equili::MatchingEngine engine{};
+			engine.Apply({.seq = 1, .timestamp = 0, .body = equili::TimeAdvance{}});
+		}, "a first command that isn't Init");
+		ExpectFatal([]
+		{
+			equili::MatchingEngine engine{};
+			engine.Apply({.seq = 1, .timestamp = 0, .body = StandardInit()});
+			engine.Apply({.seq = 2, .timestamp = 0, .body = StandardInit()});
+		}, "a second Init");
+		ExpectFatal([]
+		{
+			equili::MatchingEngine engine{};
+			engine.Apply({.seq = 1, .timestamp = 0, .body = StandardInit()});
+			engine.Apply({.seq = 3, .timestamp = 0, .body = equili::TimeAdvance{}});
+		}, "a seq that skips one");
+		ExpectFatal([]
+		{
+			equili::MatchingEngine engine{};
+			engine.Apply({.seq = 1, .timestamp = 0, .body = StandardInit()});
+			engine.Apply({.seq = 1, .timestamp = 0, .body = equili::TimeAdvance{}});
+		}, "a seq that repeats");
+		ExpectFatal([]
+		{
+			equili::Init init{StandardInit()};
+			init.engineVersion = 2;
+			const TestEngine engine{init};
+		}, "Init for another engine version");
 		ExpectFatal([]
 		{
 			equili::Ledger ledger{};
@@ -461,7 +550,7 @@ namespace
 
 		const auto engineWithUsdc{[]
 		{
-			equili::MatchingEngine engine{StandardConfig()};
+			TestEngine engine{};
 			engine.AddAsset(2, "USDC", 6);
 			return engine;
 		}};
@@ -470,13 +559,13 @@ namespace
 		ExpectFatal([&] { engineWithUsdc().Deposit(2, AddressOf(1), 2, 1); }, "a chain event that skips an id");
 		ExpectFatal([&]
 		{
-			equili::MatchingEngine engine{engineWithUsdc()};
+			TestEngine engine{engineWithUsdc()};
 			engine.Deposit(1, AddressOf(1), 2, 1);
 			engine.Deposit(1, AddressOf(1), 2, 1);
 		}, "a chain event that arrives twice");
 		ExpectFatal([&]
 		{
-			equili::MatchingEngine engine{engineWithUsdc()};
+			TestEngine engine{engineWithUsdc()};
 			engine.Deposit(1, AddressOf(1), 2, 1);
 			engine.ChainWithdraw(1, AddressOf(1), 2, 1);
 		}, "deposits and chain withdrawals sharing one counter");
@@ -496,6 +585,7 @@ int main()
 	TestOpenOrderLimit();
 	TestWithdraw();
 	TestCancelAll();
+	TestCommands();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

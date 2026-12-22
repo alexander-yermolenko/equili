@@ -226,6 +226,7 @@ namespace
 	private:
 		void Execute(const std::vector<std::string>&);
 		void SendOrder(const std::vector<std::string>&);
+		void Send(const equili::CommandBody&);
 		void TakeEvents(const std::string&);
 		void Expect(const std::vector<std::string>&);
 		void Assert(const std::vector<std::string>&);
@@ -255,6 +256,7 @@ namespace
 		std::uint64_t lastRequestId{}; // the runner numbers withdraw requests 1, 2, 3 like a client would
 		equili::ChainEventId lastChainEventId{}; // and chain events 1, 2, 3 like the vault would
 		equili::Time now{}; // the time of the next command; it starts at 0 (spec 15.1)
+		std::uint64_t lastSeq{}; // every command gets the next seq: 1, 2, 3 (spec 7)
 		std::map<equili::MarketId, equili::Bps> takerFees{}; // each market's taker fee as it is now, the default maxfee
 	};
 
@@ -304,14 +306,15 @@ namespace
 			equili::Address fee{};
 			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
 			accountLabels[fee] = "FEE";
-			engine.emplace(equili::EngineConfig{.feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}); // spec 4.4
-			engine->AddAsset(1, "ETH", 18);
-			engine->AddAsset(2, "USDC", 6);
-			engine->AddAsset(3, "BTC", 8);
-			engine->AddMarket(ethUsdc);
-			engine->AddMarket(btcUsdc);
-			engine->SetMarketStatus(ethUsdc.id, equili::MarketStatus::Open);
-			engine->SetMarketStatus(btcUsdc.id, equili::MarketStatus::Open);
+			engine.emplace();
+			Send(equili::Init{.engineVersion = equili::EngineVersion, .feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}); // spec 4.4
+			Send(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18});
+			Send(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6});
+			Send(equili::AddAsset{.assetId = 3, .symbol = "BTC", .decimals = 8});
+			Send(equili::AddMarket{.market = ethUsdc});
+			Send(equili::AddMarket{.market = btcUsdc});
+			Send(equili::SetMarketStatus{.marketId = ethUsdc.id, .status = equili::MarketStatus::Open});
+			Send(equili::SetMarketStatus{.marketId = btcUsdc.id, .status = equili::MarketStatus::Open});
 			for (const auto& [symbol, market] : marketTable) takerFees[market.id] = market.takerFeeBps;
 			for (const equili::Event& event : engine->TakeEvents()) // not compared (spec 15.2), but none may fail
 			{
@@ -339,16 +342,16 @@ namespace
 			now += step;
 		}
 
-		engine->AdvanceTime(now); // every command first moves the engine's clock to the current time (spec 7)
 		if (statement == "advance")
 		{
-			TakeEvents(""); // TimeAdvance: moving the clock is all it does
+			Send(equili::TimeAdvance{}); // moving the clock, and the sweep that comes with it, is all it does
+			TakeEvents("");
 		}
 		else if (statement == "deposit")
 		{
 			const AssetInfo& asset{Asset(Word(words, 2))};
 			const equili::Amount amount{ToAtoms(Word(words, 3), asset.decimals)};
-			engine->Deposit(++lastChainEventId, Account(words[1]), asset.id, amount);
+			Send(equili::Deposit{.chainEventId = ++lastChainEventId, .account = Account(words[1]), .asset = asset.id, .amount = amount});
 			deposited[asset.id] += amount;
 			TakeEvents("");
 			for (const equili::Event& event : pending)
@@ -361,7 +364,7 @@ namespace
 		{
 			const auto found{sentOrders.find(Word(words, 2))};
 			if (found == sentOrders.end()) throw std::runtime_error{"no order was sent as " + words[2]};
-			engine->ChainCancel(++lastChainEventId, Account(words[1]), found->second.hash, found->second.expiresAt);
+			Send(equili::ChainCancel{.chainEventId = ++lastChainEventId, .account = Account(words[1]), .orderHash = found->second.hash, .expiresAt = found->second.expiresAt});
 			TakeEvents("");
 			for (const equili::Event& event : pending)
 			{
@@ -372,14 +375,14 @@ namespace
 		else if (statement == "chain-withdraw")
 		{
 			const AssetInfo& asset{Asset(Word(words, 2))};
-			engine->ChainWithdraw(++lastChainEventId, Account(words[1]), asset.id, ToAtoms(Word(words, 3), asset.decimals));
+			Send(equili::ChainWithdrawal{.chainEventId = ++lastChainEventId, .account = Account(words[1]), .asset = asset.id, .amount = ToAtoms(Word(words, 3), asset.decimals)});
 			TakeEvents("");
 		}
 		else if (statement == "withdraw")
 		{
 			const AssetInfo& asset{Asset(Word(words, 2))};
 			const equili::WithdrawRequest request{.account = Account(words[1]), .asset = asset.id, .amount = ToAtoms(Word(words, 3), asset.decimals), .requestId = ++lastRequestId};
-			engine->Withdraw(request);
+			Send(request);
 			TakeEvents("");
 			for (const equili::Event& event : pending) // a rejection must echo the request
 			{
@@ -394,7 +397,7 @@ namespace
 		else if (statement == "cancel-all")
 		{
 			const equili::MarketId marketId{words.size() > 2 ? Market(words[2]).id : equili::MarketId{0}}; // 0: every market
-			engine->CancelAll(Account(Word(words, 1)), marketId);
+			Send(equili::CancelAll{.account = Account(Word(words, 1)), .marketId = marketId});
 			TakeEvents("");
 			for (const equili::Event& event : pending)
 			{
@@ -404,19 +407,19 @@ namespace
 		}
 		else if (statement == "cancel")
 		{
-			engine->Cancel(Account(Word(words, 1)), OrderIdOf(Word(words, 2)));
+			Send(equili::CancelOrder{.account = Account(Word(words, 1)), .orderId = OrderIdOf(Word(words, 2))});
 			TakeEvents("");
 		}
 		else if (statement == "halt" || statement == "open")
 		{
-			engine->SetMarketStatus(Market(Word(words, 1)).id, statement == "halt" ? equili::MarketStatus::Halted : equili::MarketStatus::Open);
+			Send(equili::SetMarketStatus{.marketId = Market(Word(words, 1)).id, .status = statement == "halt" ? equili::MarketStatus::Halted : equili::MarketStatus::Open});
 			TakeEvents("");
 		}
 		else if (statement == "fees")
 		{
 			const std::map<std::string, std::string> options{Options(words, 2)};
 			if (!options.contains("taker") || !options.contains("maker")) throw std::runtime_error{"fees needs taker=<bps> and maker=<bps>"};
-			engine->SetMarketFees(Market(Word(words, 1)).id, static_cast<equili::Bps>(std::stoi(options.at("taker"))), static_cast<equili::Bps>(std::stoi(options.at("maker"))));
+			Send(equili::SetMarketFees{.marketId = Market(Word(words, 1)).id, .takerFeeBps = static_cast<equili::Bps>(std::stoi(options.at("taker"))), .makerFeeBps = static_cast<equili::Bps>(std::stoi(options.at("maker")))});
 			TakeEvents("");
 		}
 		else
@@ -463,7 +466,7 @@ namespace
 		order.orderHash = HashOf(hashLabel);
 		if (!label.empty()) sentOrders[label] = SentOrder{.hash = order.orderHash, .expiresAt = order.expiresAt};
 
-		engine->Submit(order);
+		Send(order);
 		TakeEvents(label);
 		for (const equili::Event& event : pending) // the order's own events must carry what was sent
 		{
@@ -472,6 +475,11 @@ namespace
 			if (accepted != nullptr && (accepted->marketId != market.id || accepted->expiresAt != order.expiresAt || accepted->orderHash != order.orderHash || accepted->clientOrderId != order.clientOrderId)) throw std::runtime_error{"OrderAccepted must carry the order's market, expiry, hash and client order id"};
 			if (rejected != nullptr && (rejected->marketId != market.id || rejected->orderHash != order.orderHash || rejected->clientOrderId != order.clientOrderId)) throw std::runtime_error{"OrderRejected must carry the order's market, hash and client order id"};
 		}
+	}
+
+	void ScenarioRunner::Send(const equili::CommandBody& body)
+	{
+		engine->Apply(equili::Command{.seq = ++lastSeq, .timestamp = now, .body = body});
 	}
 
 	void ScenarioRunner::TakeEvents(const std::string& label)
