@@ -80,7 +80,8 @@ namespace equili
 	{
 		AddAsset,
 		AddMarket,
-		SetMarketStatus
+		SetMarketStatus,
+		SetMarketFees
 	};
 
 	struct Asset

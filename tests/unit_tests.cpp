@@ -77,6 +77,7 @@ namespace
 		const equili::Event& event{events.front()};
 		if (const auto* e{std::get_if<equili::AssetAdded>(&event)}) return "AssetAdded " + e->symbol;
 		if (const auto* e{std::get_if<equili::MarketAdded>(&event)}) return "MarketAdded k=" + equili::ToString(e->market.k);
+		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event)}) return "MarketFeesChanged " + std::to_string(e->takerFeeBps) + "/" + std::to_string(e->makerFeeBps);
 		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return std::string{"MarketStatusChanged "} + equili::Name(e->status);
 		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"AdminRejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
 		if (const auto* e{std::get_if<equili::OrderRejected>(&event)}) return std::string{"OrderRejected "} + equili::Name(e->reason);
@@ -218,6 +219,41 @@ namespace
 		engine.Submit(order);
 		const std::vector<equili::Event> events{engine.TakeEvents()};
 		Check(events.size() == 2 && std::holds_alternative<equili::OrderAccepted>(events[0]) && std::holds_alternative<equili::OrderRested>(events[1]), "the open market takes the order");
+	}
+
+	void TestMarketFees()
+	{
+		equili::MatchingEngine engine{StandardConfig()};
+		engine.AddAsset(1, "ETH", 18);
+		engine.AddAsset(2, "USDC", 6);
+		engine.AddMarket(ethUsdc);
+		engine.TakeEvents();
+
+		engine.SetMarketFees(9, 10, 0);
+		Expect(engine, "AdminRejected SetMarketFees UnknownMarket", "fees for a market that doesn't exist");
+		engine.SetMarketFees(1, 1'001, 0);
+		Expect(engine, "AdminRejected SetMarketFees InvalidMarket", "a taker fee above 1000 bps");
+		engine.SetMarketFees(1, 0, 1'001);
+		Expect(engine, "AdminRejected SetMarketFees InvalidMarket", "a maker fee above 1000 bps");
+		engine.SetMarketFees(1, 1'000, 1'000);
+		Expect(engine, "MarketFeesChanged 1000/1000", "fees of exactly 1000 bps");
+		engine.SetMarketFees(1, 30, 5);
+		Expect(engine, "MarketFeesChanged 30/5", "a change while the market is halted");
+		engine.SetMarketFees(1, 2'000, 0);
+		engine.TakeEvents();
+
+		engine.SetMarketStatus(1, equili::MarketStatus::Open);
+		engine.Deposit(1, AddressOf(1), 2, equili::Pow10(10)); // 10,000 USDC
+		engine.TakeEvents();
+		const auto submit{[&](const std::uint8_t hash, const equili::Bps maxFeeBps) // a resting buy at 3000.00: "accepted" or the reject reason
+		{
+			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = maxFeeBps, .expiresAt = 86'400'000, .orderHash = HashOf(hash)});
+			const std::vector<equili::Event> events{engine.TakeEvents()};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			return std::string{"accepted"};
+		}};
+		Check(submit(1, 29) == "FeeLimitTooLow", "a rejected change leaves the fees as they were, so 30 still applies");
+		Check(submit(2, 30) == "accepted", "and a maxFeeBps of 30 is enough");
 	}
 
 	void TestOrderExpiry()
@@ -454,6 +490,7 @@ int main()
 	TestAddAsset();
 	TestAddMarket();
 	TestMarketStatus();
+	TestMarketFees();
 	TestOrderExpiry();
 	TestChainCancelHashes();
 	TestOpenOrderLimit();

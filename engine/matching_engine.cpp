@@ -118,6 +118,18 @@ namespace equili
 		events.push_back(MarketStatusChanged{.marketId = id, .status = status});
 	}
 
+	void MatchingEngine::SetMarketFees(const MarketId id, const Bps takerFeeBps, const Bps makerFeeBps)
+	{
+		const CommandType command{CommandType::SetMarketFees};
+		const auto found{markets.find(id)};
+		if (found == markets.end()) return AdminReject(command, RejectReason::UnknownMarket);
+		if (takerFeeBps > maxAllowedFeeBps || makerFeeBps > maxAllowedFeeBps) return AdminReject(command, RejectReason::InvalidMarket);
+
+		found->second.config.takerFeeBps = takerFeeBps;
+		found->second.config.makerFeeBps = makerFeeBps;
+		events.push_back(MarketFeesChanged{.marketId = id, .takerFeeBps = takerFeeBps, .makerFeeBps = makerFeeBps});
+	}
+
 	void MatchingEngine::AdvanceTime(const Time timestamp)
 	{
 		if (timestamp < now) Fatal("time can't go backwards");

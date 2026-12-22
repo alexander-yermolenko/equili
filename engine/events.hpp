@@ -27,6 +27,13 @@ namespace equili
 		MarketStatus status{};
 	};
 
+	struct MarketFeesChanged
+	{
+		MarketId marketId{};
+		Bps takerFeeBps{};
+		Bps makerFeeBps{};
+	};
+
 	struct AdminRejected
 	{
 		CommandType commandType{};
@@ -122,7 +129,7 @@ namespace equili
 		RejectReason reason{};
 	};
 
-	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, ChainCancelApplied, WithdrawalApproved, WithdrawalRejected>;
+	using Event = std::variant<AssetAdded, MarketAdded, MarketStatusChanged, MarketFeesChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, ChainCancelApplied, WithdrawalApproved, WithdrawalRejected>;
 
 	const char* Name(RejectReason);
 	const char* Name(DoneReason);

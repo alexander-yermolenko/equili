@@ -64,6 +64,7 @@ namespace equili
 			case CommandType::AddAsset: return "AddAsset";
 			case CommandType::AddMarket: return "AddMarket";
 			case CommandType::SetMarketStatus: return "SetMarketStatus";
+			case CommandType::SetMarketFees: return "SetMarketFees";
 		}
 		return "?";
 	}

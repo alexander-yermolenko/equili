@@ -255,6 +255,7 @@ namespace
 		std::uint64_t lastRequestId{}; // the runner numbers withdraw requests 1, 2, 3 like a client would
 		equili::ChainEventId lastChainEventId{}; // and chain events 1, 2, 3 like the vault would
 		equili::Time now{}; // the time of the next command; it starts at 0 (spec 15.1)
+		std::map<equili::MarketId, equili::Bps> takerFees{}; // each market's taker fee as it is now, the default maxfee
 	};
 
 	void ScenarioRunner::Run(const std::string& path)
@@ -311,6 +312,7 @@ namespace
 			engine->AddMarket(btcUsdc);
 			engine->SetMarketStatus(ethUsdc.id, equili::MarketStatus::Open);
 			engine->SetMarketStatus(btcUsdc.id, equili::MarketStatus::Open);
+			for (const auto& [symbol, market] : marketTable) takerFees[market.id] = market.takerFeeBps;
 			for (const equili::Event& event : engine->TakeEvents()) // not compared (spec 15.2), but none may fail
 			{
 				if (const auto* rejected{std::get_if<equili::AdminRejected>(&event)}) throw std::runtime_error{std::string{"the engine rejected the fixture: "} + equili::Name(rejected->commandType) + " " + equili::Name(rejected->reason)};
@@ -410,6 +412,13 @@ namespace
 			engine->SetMarketStatus(Market(Word(words, 1)).id, statement == "halt" ? equili::MarketStatus::Halted : equili::MarketStatus::Open);
 			TakeEvents("");
 		}
+		else if (statement == "fees")
+		{
+			const std::map<std::string, std::string> options{Options(words, 2)};
+			if (!options.contains("taker") || !options.contains("maker")) throw std::runtime_error{"fees needs taker=<bps> and maker=<bps>"};
+			engine->SetMarketFees(Market(Word(words, 1)).id, static_cast<equili::Bps>(std::stoi(options.at("taker"))), static_cast<equili::Bps>(std::stoi(options.at("maker"))));
+			TakeEvents("");
+		}
 		else
 		{
 			throw std::runtime_error{"unknown or not yet supported statement: " + statement};
@@ -428,7 +437,7 @@ namespace
 			.side = Word(words, 2) == "buy" ? equili::Side::Buy : equili::Side::Sell,
 			.price = ToTicks(Word(words, 3), market),
 			.quantity = ToLots(Word(words, 4), market),
-			.maxFeeBps = market.takerFeeBps, // spec 15.2: the default is the market's taker fee
+			.maxFeeBps = takerFees.at(market.id), // spec 15.2: the default is the market's taker fee
 			.expiresAt = now + 86'400'000 // and one day from now
 		};
 		if (words[2] != "buy" && words[2] != "sell") throw std::runtime_error{"expected buy or sell, got " + words[2]};
@@ -491,6 +500,10 @@ namespace
 			else if (const auto* done{std::get_if<equili::OrderDone>(&event)})
 			{
 				if (done->marketId != MarketOfOrder(done->orderId).id) throw std::runtime_error{"OrderDone must name the market of its order"};
+			}
+			else if (const auto* fees{std::get_if<equili::MarketFeesChanged>(&event)})
+			{
+				takerFees[fees->marketId] = fees->takerFeeBps;
 			}
 			else if (const auto* approved{std::get_if<equili::WithdrawalApproved>(&event)})
 			{
@@ -564,6 +577,14 @@ namespace
 		{
 			const auto* rejected{std::get_if<equili::CancelRejected>(&event)};
 			matches = rejected != nullptr && rejected->orderId == OrderIdOf(Word(words, 2));
+		}
+		else if (kind == "market-fees")
+		{
+			const auto* changed{std::get_if<equili::MarketFeesChanged>(&event)};
+			const std::map<std::string, std::string> options{Options(words, 3)};
+			matches = changed != nullptr && changed->marketId == Market(Word(words, 2)).id;
+			if (matches && options.contains("taker")) matches = changed->takerFeeBps == std::stoi(options.at("taker"));
+			if (matches && options.contains("maker")) matches = changed->makerFeeBps == std::stoi(options.at("maker"));
 		}
 		else if (kind == "market-status")
 		{
@@ -726,6 +747,7 @@ namespace
 		if (const auto* e{std::get_if<equili::CancelAllDone>(&event)}) return "cancel-all-done " + account(e->account) + " " + std::to_string(e->cancelledCount);
 		if (const auto* e{std::get_if<equili::WithdrawalApproved>(&event)}) return "withdrawal " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset)) + (e->forced ? " forced" : "");
 		if (const auto* e{std::get_if<equili::WithdrawalRejected>(&event)}) return "withdrawal-rejected " + account(e->account) + " " + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event)}) return "market-fees " + MarketSymbol(e->marketId) + " taker=" + std::to_string(e->takerFeeBps) + " maker=" + std::to_string(e->makerFeeBps);
 		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return "market-status " + MarketSymbol(e->marketId) + " " + equili::Name(e->status);
 		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"admin-rejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
 		return "an event of another kind";

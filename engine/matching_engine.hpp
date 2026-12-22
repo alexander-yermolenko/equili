@@ -53,6 +53,7 @@ namespace equili
 		void AddAsset(AssetId, const std::string&, std::uint8_t);
 		void AddMarket(const MarketConfig&);
 		void SetMarketStatus(MarketId, MarketStatus);
+		void SetMarketFees(MarketId, Bps, Bps);
 		void AdvanceTime(Time);
 		void Deposit(ChainEventId, const Address&, AssetId, Amount);
 		void ChainCancel(ChainEventId, const Address&, const Hash&, Time);

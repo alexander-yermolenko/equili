@@ -1,0 +1,44 @@
+scenario "A fee change applies to resting orders too, but never above their maxFeeBps"
+fixture standard # ETH/USDC starts at taker 10 bps, maker 0
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+deposit B ETH 3
+expect  deposit B ETH 3
+
+order   A buy 2900.00 1.0 gtc as=a1 # maxfee is 10 by default, so this locks 2900 + 2.9
+expect  accepted a1
+expect  rested a1 2900.00 1.0
+order   B sell 3000.00 1.0 gtc maxfee=30 as=b1
+expect  accepted b1
+expect  rested b1 3000.00 1.0
+
+fees    ETH/USDC taker=20 maker=15
+expect  market-fees ETH/USDC taker=20 maker=15
+
+# a lock never moves when fees change, because it was worked out from the order's own maxFeeBps
+assert  balance A USDC available=7097.1 locked=2902.9
+
+# the new rates apply at the time of the fill, capped by each order's maxFeeBps
+order   B sell 2900.00 1.0 ioc as=b2 # the default maxfee is now 20, like the new taker fee
+expect  accepted b2
+expect  trade 2900.00 1.0 maker=a1 taker=b2 maker-fee=2.9 taker-fee=5.8 # a1 pays 10 bps, not 15
+expect  done a1 Filled filled=1.0
+expect  done b2 Filled filled=1.0
+assert  balance A USDC available=7097.1 locked=0 # a1 paid exactly what it had locked
+
+order   A buy 3000.00 1.0 ioc as=a2
+expect  accepted a2
+expect  trade 3000.00 1.0 maker=b1 taker=a2 maker-fee=4.5 taker-fee=6 # b1 allowed up to 30, so it pays the full 15
+expect  done b1 Filled filled=1.0
+expect  done a2 Filled filled=1.0
+
+# an order signed for less than the new taker fee is now too low
+order   A buy 3000.00 1.0 gtc maxfee=10 as=a3
+expect  rejected a3 FeeLimitTooLow
+
+assert  balance A USDC available=4091.1 locked=0
+assert  balance A ETH available=2 locked=0
+assert  balance B USDC available=5889.7 locked=0
+assert  balance B ETH available=1 locked=0
+assert  balance FEE USDC available=19.2 locked=0
