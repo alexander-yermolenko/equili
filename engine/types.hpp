@@ -107,5 +107,7 @@ namespace equili
 		Price maxPrice{};
 		Bps takerFeeBps{};
 		Bps makerFeeBps{};
+
+		bool operator==(const MarketConfig&) const = default;
 	};
 }

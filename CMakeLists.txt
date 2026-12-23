@@ -20,6 +20,7 @@ if(EQUILI_SANITIZE)
 endif()
 
 add_library(equili_engine STATIC
+	engine/codec.cpp
 	engine/events.cpp
 	engine/ledger.cpp
 	engine/matching_engine.cpp

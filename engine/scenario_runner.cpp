@@ -1,3 +1,4 @@
+#include "codec.hpp"
 #include "matching_engine.hpp"
 #include "units.hpp"
 
@@ -58,6 +59,12 @@ namespace
 	};
 
 	const std::map<std::string, equili::MarketConfig> marketTable{{"ETH/USDC", ethUsdc}, {"BTC/USDC", btcUsdc}};
+
+	equili::AddMarket Listing(equili::MarketConfig market) // k isn't a field of AddMarket (spec 6), so the command leaves it 0 and the engine works it out
+	{
+		market.k = 0;
+		return equili::AddMarket{.market = market};
+	}
 
 	const AssetInfo& Asset(const std::string& symbol)
 	{
@@ -317,8 +324,8 @@ namespace
 			Send(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18});
 			Send(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6});
 			Send(equili::AddAsset{.assetId = 3, .symbol = "BTC", .decimals = 8});
-			Send(equili::AddMarket{.market = ethUsdc});
-			Send(equili::AddMarket{.market = btcUsdc});
+			Send(Listing(ethUsdc));
+			Send(Listing(btcUsdc));
 			Send(equili::SetMarketStatus{.marketId = ethUsdc.id, .status = equili::MarketStatus::Open});
 			Send(equili::SetMarketStatus{.marketId = btcUsdc.id, .status = equili::MarketStatus::Open});
 			for (const auto& [symbol, market] : marketTable) takerFees[market.id] = market.takerFeeBps;
@@ -495,7 +502,10 @@ namespace
 
 	void ScenarioRunner::Send(const equili::CommandBody& body)
 	{
-		engine->Apply(equili::Command{.seq = ++lastSeq, .timestamp = now, .body = body});
+		const equili::Command command{.seq = ++lastSeq, .timestamp = now, .body = body};
+		const std::optional<equili::Command> decoded{equili::Decode(equili::Encode(command))};
+		if (!decoded.has_value() || *decoded != command) throw std::runtime_error{"command " + std::to_string(command.seq) + " came back from Encode and Decode different"};
+		engine->Apply(*decoded); // the engine gets the copy that went through bytes, so every scenario tests the codec too
 	}
 
 	void ScenarioRunner::TakeEvents(const std::string& label)

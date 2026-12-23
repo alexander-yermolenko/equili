@@ -1,3 +1,4 @@
+#include "codec.hpp"
 #include "matching_engine.hpp"
 #include "units.hpp"
 
@@ -9,6 +10,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <variant>
 #include <vector>
@@ -525,6 +527,152 @@ namespace
 		Check(rejected != nullptr && rejected->reason == equili::RejectReason::InsufficientBalance, "so the fee account is known before it earns anything");
 	}
 
+	std::vector<equili::Command> EveryCommand() // one of each kind, every field set, and no two fields of one command alike, so a field that goes missing or swaps places shows
+	{
+		equili::Hash hash{HashOf(7)};
+		hash[31] = 0xAB;
+		const equili::MarketConfig market{.id = 3, .baseAsset = 4, .quoteAsset = 5, .lotSize = equili::Pow10(20) + 6, .tickSize = 7, .minQuantity = 8, .maxQuantity = 9, .minPrice = 10, .maxPrice = 11, .takerFeeBps = 12, .makerFeeBps = 13};
+		return
+		{
+			{.seq = 1, .timestamp = 100, .body = equili::Init{.engineVersion = 1, .feeAccount = FeeAccount(), .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}},
+			{.seq = 2, .timestamp = 200, .body = equili::AddAsset{.assetId = 9, .symbol = "wstETH.e", .decimals = 18}},
+			{.seq = 3, .timestamp = 300, .body = equili::AddMarket{.market = market}},
+			{.seq = 4, .timestamp = 400, .body = equili::SetMarketStatus{.marketId = 3, .status = equili::MarketStatus::Halted}},
+			{.seq = 5, .timestamp = 500, .body = equili::SetMarketFees{.marketId = 3, .takerFeeBps = 25, .makerFeeBps = 5}},
+			{.seq = 6, .timestamp = 600, .body = equili::Deposit{.chainEventId = 1, .account = AddressOf(1), .asset = 2, .amount = equili::Pow10(30) + 1}},
+			{.seq = 7, .timestamp = 700, .body = equili::ChainCancel{.chainEventId = 2, .account = AddressOf(2), .orderHash = hash, .expiresAt = 86'400'000}},
+			{.seq = 8, .timestamp = 800, .body = equili::ChainWithdrawal{.chainEventId = 3, .account = AddressOf(3), .asset = 4, .amount = 5}},
+			{.seq = 9, .timestamp = 900, .body = equili::NewOrder{.account = AddressOf(4), .marketId = 2, .side = equili::Side::Sell, .timeInForce = equili::TimeInForce::PostOnly, .price = 315'025, .quantity = 20'000, .maxFeeBps = 10, .expiresAt = 3'600'000, .orderHash = hash, .clientOrderId = 42}},
+			{.seq = 10, .timestamp = 1'000, .body = equili::CancelOrder{.account = AddressOf(5), .orderId = 77}},
+			{.seq = 11, .timestamp = 1'100, .body = equili::CancelAll{.account = AddressOf(6), .marketId = 2}},
+			{.seq = 12, .timestamp = 1'200, .body = equili::WithdrawRequest{.account = AddressOf(7), .asset = 3, .amount = 1'500, .requestId = 99}},
+			{.seq = 13, .timestamp = 1'300, .body = equili::TimeAdvance{}}
+		};
+	}
+
+	std::uint64_t Fingerprint(const equili::Bytes& bytes) // 64-bit FNV-1a: change any byte and the result changes
+	{
+		std::uint64_t hash{0xCBF29CE484222325};
+		for (const std::uint8_t byte : bytes) hash = (hash ^ byte) * 0x100000001B3;
+		return hash;
+	}
+
+	bool RoundTrips(const equili::Command& command)
+	{
+		const std::optional<equili::Command> decoded{equili::Decode(equili::Encode(command))};
+		return decoded.has_value() && *decoded == command;
+	}
+
+	bool Decodes(const equili::Bytes& bytes)
+	{
+		return equili::Decode(bytes).has_value();
+	}
+
+	void TestCodec()
+	{
+		const char* names[]{"Init", "AddAsset", "AddMarket", "SetMarketStatus", "SetMarketFees", "Deposit", "ChainCancel", "ChainWithdrawal", "NewOrder", "CancelOrder", "CancelAll", "WithdrawRequest", "TimeAdvance"};
+		const std::vector<equili::Command> commands{EveryCommand()};
+		Check(commands.size() == std::variant_size_v<equili::CommandBody>, "the test has one command of every kind");
+		for (const equili::Command& command : commands)
+		{
+			Check(command.body.index() == command.seq - 1, std::string{"command "} + std::to_string(command.seq) + " is the next kind");
+			Check(RoundTrips(command), std::string{names[command.body.index()]} + " comes back from Encode and Decode unchanged");
+		}
+
+		equili::Bytes all{};
+		for (const equili::Command& command : commands)
+		{
+			const equili::Bytes bytes{equili::Encode(command)};
+			all.insert(all.end(), bytes.begin(), bytes.end());
+		}
+		Check(all.size() == 709 && Fingerprint(all) == 0x3FAB26472F39B2EC, "all 13 commands encode to exactly the reference bytes: a field in another order or of another size changes the journal format");
+
+		const equili::Bytes cancel{equili::Encode({.seq = 1, .timestamp = 2, .body = equili::CancelOrder{.account = AddressOf(5), .orderId = 258}})};
+		equili::Bytes expected{1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 9}; // seq 1, timestamp 2, type 9: CancelOrder is the variant's 10th kind
+		expected.insert(expected.end(), 19, 0); // the account, 0x00...05
+		expected.push_back(5);
+		expected.insert(expected.end(), {2, 1, 0, 0, 0, 0, 0, 0}); // orderId 258 is 0x0102, lowest byte first
+		Check(cancel == expected, "a CancelOrder's bytes are seq, timestamp, type, account, orderId, each number lowest byte first");
+
+		const equili::Bytes minusOne{equili::Encode({.seq = 1, .timestamp = -1, .body = equili::TimeAdvance{}})};
+		Check(minusOne.size() == 17 && minusOne[8] == 0xFF && minusOne[15] == 0xFF && minusOne[16] == 12, "a negative int64 is written in two's complement: -1 is eight 0xFF bytes");
+
+		equili::Command extremes{commands[8]};
+		auto& order{std::get<equili::NewOrder>(extremes.body)};
+		order.price = std::numeric_limits<std::int64_t>::min();
+		order.quantity = std::numeric_limits<std::int64_t>::max();
+		order.expiresAt = -1;
+		extremes.seq = std::numeric_limits<std::uint64_t>::max();
+		Check(RoundTrips(extremes), "the smallest and largest int64 and uint64 come back unchanged");
+		equili::Command biggest{commands[5]};
+		std::get<equili::Deposit>(biggest.body).amount = ~equili::Amount{};
+		Check(RoundTrips(biggest), "the largest uint128 amount comes back unchanged");
+
+		equili::Command noSymbol{commands[1]};
+		std::get<equili::AddAsset>(noSymbol.body).symbol = "";
+		Check(RoundTrips(noSymbol), "an empty symbol comes back unchanged");
+		equili::Command longSymbol{commands[1]};
+		std::get<equili::AddAsset>(longSymbol.body).symbol = std::string(300, 'x');
+		Check(RoundTrips(longSymbol), "a 300-character symbol comes back unchanged: the codec writes what it gets and the engine rejects it");
+
+		const equili::Bytes newOrder{equili::Encode(commands[8])};
+		int prefixesDecoded{};
+		for (std::size_t size{}; size < newOrder.size(); ++size)
+		{
+			if (equili::Decode(std::span{newOrder}.first(size)).has_value()) ++prefixesDecoded;
+		}
+		Check(prefixesDecoded == 0, "a command cut short at any byte doesn't decode");
+		equili::Bytes longer{newOrder};
+		longer.push_back(0);
+		Check(!Decodes(longer), "a command with a byte left over doesn't decode");
+		Check(!Decodes({}), "no bytes at all don't decode");
+
+		equili::Bytes type{equili::Encode(commands[0])};
+		type[16] = 13;
+		Check(!Decodes(type), "type 13 doesn't decode, even with an Init's fields after it: there are 13 kinds, 0 to 12");
+		type[16] = 0xFF;
+		Check(!Decodes(type), "type 255 doesn't decode");
+
+		const std::size_t sideAt{17 + 20 + 2}; // after the header, the account and the marketId
+		equili::Bytes side{newOrder};
+		side[sideAt] = 0;
+		Check(Decodes(side), "side 0 is Buy");
+		side[sideAt] = 2;
+		Check(!Decodes(side), "side 2 doesn't decode: only Buy and Sell exist");
+		equili::Bytes timeInForce{newOrder};
+		timeInForce[sideAt + 1] = 4;
+		Check(!Decodes(timeInForce), "timeInForce 4 doesn't decode: there are 4, 0 to 3");
+		equili::Bytes status{equili::Encode(commands[3])};
+		status[17 + 2] = 2;
+		Check(!Decodes(status), "market status 2 doesn't decode: only Open and Halted exist");
+
+		equili::Bytes symbol{equili::Encode(commands[1])};
+		symbol[19] = symbol[20] = symbol[21] = symbol[22] = 0xFF; // the symbol's length, now 4,294,967,295 bytes
+		Check(!Decodes(symbol), "a string longer than the bytes that are left doesn't decode, and nothing gets allocated for it");
+
+		const equili::Bytes three{1, 2, 3};
+		equili::Reader reader{three};
+		std::uint16_t first{};
+		std::uint16_t second{};
+		reader >> first;
+		Check(!reader.Failed() && first == 0x0201 && !reader.AtEnd(), "a Reader reads numbers lowest byte first");
+		reader >> second;
+		Check(reader.Failed() && second == 0, "reading past the end fails and gives 0");
+		std::uint8_t after{};
+		reader >> after;
+		Check(reader.Failed() && after == 0, "and once a Reader has failed, it stays failed");
+
+		equili::Writer writer{};
+		writer << std::string{"ETH"};
+		const equili::Bytes eth{writer.Take()};
+		Check(eth == equili::Bytes{3, 0, 0, 0, 'E', 'T', 'H'}, "a string is its length as a uint32, then its bytes");
+		std::string text{"previous"};
+		equili::Reader again{eth};
+		again >> text;
+		Check(!again.Failed() && again.AtEnd() && text == "ETH", "reading a string replaces what was there");
+		Check(writer.Take().empty(), "Take leaves the Writer empty, ready for the next command");
+	}
+
 	void TestFatal()
 	{
 		ExpectFatal([]
@@ -626,6 +774,7 @@ int main()
 	TestCancelAll();
 	TestChangeTracking();
 	TestCommands();
+	TestCodec();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";
