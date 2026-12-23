@@ -1,13 +1,19 @@
 #include "codec.hpp"
+#include "journal.hpp"
 #include "matching_engine.hpp"
 #include "units.hpp"
 
+#include <algorithm>
 #include <csignal>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <span>
@@ -673,6 +679,176 @@ namespace
 		Check(writer.Take().empty(), "Take leaves the Writer empty, ready for the next command");
 	}
 
+	struct JournalImage // a journal built in memory, and where each of its records ends
+	{
+		equili::Bytes bytes{};
+		std::vector<std::size_t> ends{}; // ends[0] is the end of the file header, ends[n] the end of record n
+	};
+
+	JournalImage BuildJournal(const std::vector<equili::Command>& commands)
+	{
+		JournalImage image{.bytes = {equili::JournalHeader.begin(), equili::JournalHeader.end()}, .ends = {equili::JournalHeader.size()}};
+		for (const equili::Command& command : commands)
+		{
+			const equili::Bytes record{equili::Frame(command)};
+			image.bytes.insert(image.bytes.end(), record.begin(), record.end());
+			image.ends.push_back(image.bytes.size());
+		}
+		return image;
+	}
+
+	bool Reads(const equili::JournalContents& journal, const equili::JournalStatus status, const std::vector<equili::Command>& commands, const std::size_t validBytes)
+	{
+		const bool problemShown{(status == equili::JournalStatus::Complete) == journal.problem.empty()};
+		return journal.status == status && journal.commands == commands && journal.validBytes == validBytes && problemShown;
+	}
+
+	std::vector<equili::Command> FirstCommands(const std::vector<equili::Command>& commands, const std::size_t count)
+	{
+		return {commands.begin(), commands.begin() + static_cast<std::ptrdiff_t>(count)};
+	}
+
+	equili::Bytes FileBytes(const std::filesystem::path& path)
+	{
+		std::ifstream file{path, std::ios::binary};
+		return {std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+	}
+
+	void TestJournal()
+	{
+		using equili::JournalStatus;
+		const std::string check{"123456789"};
+		const equili::Bytes checkBytes{check.begin(), check.end()};
+		Check(equili::Crc32c(checkBytes) == 0xE3069283, "CRC-32C of \"123456789\" is 0xE3069283, the standard check value");
+		Check(equili::Crc32c({}) == 0, "CRC-32C of no bytes is 0");
+
+		const std::vector<equili::Command> commands{EveryCommand()};
+		const JournalImage image{BuildJournal(commands)};
+		const equili::Bytes& journal{image.bytes};
+		const std::vector<std::size_t>& ends{image.ends};
+
+		const equili::Bytes record{equili::Frame(commands[9])};
+		const equili::Bytes payload{equili::Encode(commands[9])};
+		equili::Bytes expected{45, 0, 0, 0}; // the CancelOrder's payload is 45 bytes
+		equili::Writer checksums{};
+		checksums << equili::Crc32c(expected) << equili::Crc32c(payload);
+		const equili::Bytes checksumBytes{checksums.Take()};
+		expected.insert(expected.end(), checksumBytes.begin(), checksumBytes.end());
+		expected.insert(expected.end(), payload.begin(), payload.end());
+		Check(record == expected, "a record is its payload's length, the length's checksum, the payload's checksum, then the payload");
+
+		Check(Reads(equili::ParseJournal(journal), JournalStatus::Complete, commands, journal.size()), "a whole journal gives back every command, and its whole records end where the file ends");
+		Check(Reads(equili::ParseJournal({}), JournalStatus::Complete, {}, 0), "an empty file is a new journal with no commands");
+		Check(Reads(equili::ParseJournal(equili::JournalHeader), JournalStatus::Complete, {}, 8), "a journal with only its header has no commands");
+
+		int wrongCuts{};
+		for (std::size_t size{1}; size < journal.size(); ++size)
+		{
+			std::size_t whole{};
+			while (whole < commands.size() && ends[whole + 1] <= size) ++whole;
+			const bool onBoundary{std::find(ends.begin(), ends.end(), size) != ends.end()};
+			const JournalStatus status{onBoundary ? JournalStatus::Complete : JournalStatus::TornTail};
+			const std::size_t validBytes{size < ends[0] ? 0 : ends[whole]};
+			if (!Reads(equili::ParseJournal(std::span{journal}.first(size)), status, FirstCommands(commands, whole), validBytes)) ++wrongCuts;
+		}
+		Check(wrongCuts == 0, "a journal cut short at any byte gives back every whole record, says where they end, and calls the rest a torn tail");
+
+		equili::Bytes zeros{journal};
+		zeros.resize(journal.size() + 4096);
+		Check(Reads(equili::ParseJournal(zeros), JournalStatus::TornTail, commands, journal.size()), "zeros after the last record are a torn tail: some file systems leave zeros where a crash interrupted a write");
+		equili::Bytes garbage{journal};
+		garbage.insert(garbage.end(), 20, 0x5A);
+		Check(Reads(equili::ParseJournal(garbage), JournalStatus::Damaged, commands, journal.size()), "anything but zeros after the last record is damage");
+
+		equili::Bytes payloadFlip{journal};
+		payloadFlip[ends[5] + equili::RecordHeaderSize + 3] ^= 0x10;
+		const equili::JournalContents damaged{equili::ParseJournal(payloadFlip)};
+		Check(Reads(damaged, JournalStatus::Damaged, FirstCommands(commands, 5), ends[5]), "a flipped bit in a record with more after it is damage, and the records before it still come back");
+		Check(damaged.problem == "byte " + std::to_string(ends[5]) + ": a record fails its checksum", "the problem says what and at which byte: " + damaged.problem);
+		equili::Bytes lastFlip{journal};
+		lastFlip[ends[12] + equili::RecordHeaderSize] ^= 0x01;
+		Check(Reads(equili::ParseJournal(lastFlip), JournalStatus::TornTail, FirstCommands(commands, 12), ends[12]), "a broken last record with nothing after it is a torn tail");
+
+		equili::Bytes lengthFlip{journal};
+		lengthFlip[ends[5] + 3] ^= 0x40; // the length's top byte: the record now seems to run far past the end of the file
+		Check(Reads(equili::ParseJournal(lengthFlip), JournalStatus::Damaged, FirstCommands(commands, 5), ends[5]), "a flipped bit in a length is damage, not a torn tail: the length's own checksum catches it before the length is used");
+		equili::Bytes shorter{journal};
+		shorter[ends[5]] ^= 0x01;
+		Check(Reads(equili::ParseJournal(shorter), JournalStatus::Damaged, FirstCommands(commands, 5), ends[5]), "a length one byte off is damage too");
+		equili::Bytes checkFlip{journal};
+		checkFlip[ends[5] + 5] ^= 0x80;
+		Check(Reads(equili::ParseJournal(checkFlip), JournalStatus::Damaged, FirstCommands(commands, 5), ends[5]), "a flipped bit in a length's checksum is damage");
+
+		const equili::Bytes notCommand{1, 2, 3};
+		equili::Writer framing{};
+		framing << std::uint32_t{3};
+		equili::Bytes bogus{journal};
+		equili::Bytes bogusRecord{framing.Take()};
+		framing << equili::Crc32c(bogusRecord) << equili::Crc32c(notCommand);
+		const equili::Bytes bogusChecks{framing.Take()};
+		bogusRecord.insert(bogusRecord.end(), bogusChecks.begin(), bogusChecks.end());
+		bogusRecord.insert(bogusRecord.end(), notCommand.begin(), notCommand.end());
+		bogus.insert(bogus.end(), bogusRecord.begin(), bogusRecord.end());
+		Check(Reads(equili::ParseJournal(bogus), JournalStatus::Damaged, commands, journal.size()), "a record that passes its checksums but isn't a command is damage, even at the end");
+
+		equili::Bytes magic{journal};
+		magic[0] = 'X';
+		Check(Reads(equili::ParseJournal(magic), JournalStatus::Damaged, {}, 0), "a file that doesn't start with EQJL isn't a journal");
+		equili::Bytes format{journal};
+		format[4] = 2;
+		Check(Reads(equili::ParseJournal(format), JournalStatus::Damaged, {}, 0), "a journal in format 2 isn't one this engine can read");
+		const equili::Bytes notEquili{'E', 'X'};
+		Check(Reads(equili::ParseJournal(notEquili), JournalStatus::Damaged, {}, 0), "even a cut-short header has to match as far as it goes");
+
+		const std::filesystem::path path{std::filesystem::temp_directory_path() / ("equili_unit_" + std::to_string(getpid()) + ".eqj")};
+		std::filesystem::remove(path);
+		Check(Reads(equili::ReadJournal(path), JournalStatus::Complete, {}, 0), "a journal file that doesn't exist yet has no commands");
+		{
+			equili::JournalWriter writer{path, equili::ReadJournal(path)};
+			for (const equili::Command& command : commands)
+			{
+				writer.Append(command);
+				writer.Sync();
+			}
+		}
+		Check(FileBytes(path) == journal, "the writer writes the header, then each record, byte for byte as Frame makes them");
+
+		equili::Command extra{.seq = 14, .timestamp = 1'400, .body = equili::CancelOrder{.account = AddressOf(8), .orderId = 5}};
+		{
+			equili::JournalWriter writer{path, equili::ReadJournal(path)};
+			writer.Append(extra);
+		}
+		std::vector<equili::Command> all{commands};
+		all.push_back(extra);
+		const std::size_t fullSize{std::filesystem::file_size(path)};
+		Check(Reads(equili::ReadJournal(path), JournalStatus::Complete, all, fullSize), "a writer opened on an existing journal carries on after its last record, with no second header, and syncs what's left when it closes");
+
+		std::filesystem::resize_file(path, fullSize - 10); // a crash in the middle of writing the last record
+		const equili::JournalContents torn{equili::ReadJournal(path)};
+		Check(Reads(torn, JournalStatus::TornTail, commands, journal.size()), "after a crash mid-record, the journal reads back up to the last whole record");
+		extra.body = equili::CancelAll{.account = AddressOf(8), .marketId = 2};
+		{
+			equili::JournalWriter writer{path, torn};
+			writer.Append(extra);
+		}
+		all.back() = extra;
+		Check(Reads(equili::ReadJournal(path), JournalStatus::Complete, all, std::filesystem::file_size(path)), "a writer opened after a torn tail cuts it off first, so the new record follows the last whole one");
+		std::filesystem::remove(path);
+
+		ExpectFatal([]
+		{
+			const equili::JournalWriter writer{"/no/such/folder/journal.eqj", equili::JournalContents{}};
+		}, "a journal that can't be opened");
+		const std::filesystem::path untouched{std::filesystem::temp_directory_path() / ("equili_untouched_" + std::to_string(getpid()) + ".eqj")};
+		std::filesystem::remove(untouched);
+		ExpectFatal([untouched]
+		{
+			const equili::JournalWriter writer{untouched, equili::JournalContents{.status = equili::JournalStatus::Damaged}};
+		}, "a writer for a damaged journal");
+		Check(!std::filesystem::exists(untouched), "a damaged journal is refused before any file is touched");
+		std::filesystem::remove(untouched);
+	}
+
 	void TestFatal()
 	{
 		ExpectFatal([]
@@ -775,6 +951,7 @@ int main()
 	TestChangeTracking();
 	TestCommands();
 	TestCodec();
+	TestJournal();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

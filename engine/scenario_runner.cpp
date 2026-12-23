@@ -1,9 +1,11 @@
 #include "codec.hpp"
+#include "journal.hpp"
 #include "matching_engine.hpp"
 #include "units.hpp"
 
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -11,10 +13,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include <unistd.h>
 
 namespace
 {
@@ -229,6 +234,8 @@ namespace
 	class ScenarioRunner
 	{
 	public:
+		~ScenarioRunner();
+
 		void Run(const std::string& path);
 
 	private:
@@ -240,6 +247,7 @@ namespace
 		void Assert(const std::vector<std::string>&);
 		void CheckAllExpected();
 		void CheckInvariants();
+		void CheckJournal();
 		bool Checked(const equili::Event&) const;
 		equili::Address Account(const std::string&);
 		equili::OrderId OrderIdOf(const std::string&) const;
@@ -247,6 +255,9 @@ namespace
 		std::string Describe(const equili::Event&) const;
 
 		std::optional<equili::MatchingEngine> engine{};
+		std::optional<equili::JournalWriter> journal{}; // every command goes in here before the engine applies it
+		std::filesystem::path journalPath{};
+		std::vector<equili::Command> sent{}; // what the journal must give back
 		std::map<std::string, equili::Address> accounts{}; // label -> address, in order of first use
 		std::map<equili::Address, std::string> accountLabels{}; // address -> label, for messages
 		std::map<std::string, equili::OrderId> orders{}; // as=label -> orderId
@@ -273,6 +284,13 @@ namespace
 		std::map<equili::MarketId, equili::Bps> takerFees{}; // each market's taker fee as it is now, the default maxfee
 	};
 
+	ScenarioRunner::~ScenarioRunner()
+	{
+		journal.reset(); // syncs and closes the file before it's removed
+		std::error_code ignored{};
+		std::filesystem::remove(journalPath, ignored);
+	}
+
 	void ScenarioRunner::Run(const std::string& path)
 	{
 		std::ifstream file{path};
@@ -296,6 +314,7 @@ namespace
 		try
 		{
 			CheckAllExpected(); // the end of the file closes the last command's expectations
+			CheckJournal();
 		}
 		catch (const std::exception& error)
 		{
@@ -319,6 +338,11 @@ namespace
 			equili::Address fee{};
 			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
 			accountLabels[fee] = "FEE";
+			journal.reset();
+			journalPath = std::filesystem::temp_directory_path() / ("equili_scenario_" + std::to_string(::getpid()) + ".eqj");
+			std::filesystem::remove(journalPath);
+			journal.emplace(journalPath, equili::JournalContents{}); // a new engine gets a new journal
+			sent.clear();
 			engine.emplace();
 			Send(equili::Init{.engineVersion = equili::EngineVersion, .feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}); // spec 4.4
 			Send(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18});
@@ -505,6 +529,8 @@ namespace
 		const equili::Command command{.seq = ++lastSeq, .timestamp = now, .body = body};
 		const std::optional<equili::Command> decoded{equili::Decode(equili::Encode(command))};
 		if (!decoded.has_value() || *decoded != command) throw std::runtime_error{"command " + std::to_string(command.seq) + " came back from Encode and Decode different"};
+		journal->Append(*decoded); // journal first, then apply; a sequencer would also Sync here, the runner only needs the bytes and syncs at the end
+		sent.push_back(*decoded);
 		engine->Apply(*decoded); // the engine gets the copy that went through bytes, so every scenario tests the codec too
 	}
 
@@ -744,6 +770,16 @@ namespace
 		if (std::holds_alternative<equili::LevelChanged>(event)) return checkLevels;
 		if (std::holds_alternative<equili::BalanceChanged>(event)) return checkBalances;
 		return true;
+	}
+
+	void ScenarioRunner::CheckJournal() // the journal must give back exactly the commands the engine was given
+	{
+		if (!journal.has_value()) return;
+		journal->Sync();
+		const equili::JournalContents read{equili::ReadJournal(journalPath)};
+		if (read.status != equili::JournalStatus::Complete) throw std::runtime_error{"the journal reads back with a problem, " + read.problem};
+		if (read.validBytes != std::filesystem::file_size(journalPath)) throw std::runtime_error{"the journal's whole records end at byte " + std::to_string(read.validBytes) + ", before the end of the file"};
+		if (read.commands != sent) throw std::runtime_error{"the journal gives back " + std::to_string(read.commands.size()) + " commands that aren't the " + std::to_string(sent.size()) + " that were sent"};
 	}
 
 	void ScenarioRunner::CheckAllExpected()
