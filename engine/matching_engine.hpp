@@ -66,6 +66,7 @@ namespace equili
 		std::uint32_t RemoveAll(const Address&, MarketId, DoneReason);
 		void CheckChainEvent(ChainEventId);
 		void RememberHash(const Hash&, Time);
+		void EmitChanges();
 
 		Init config{};
 		bool initialized{};

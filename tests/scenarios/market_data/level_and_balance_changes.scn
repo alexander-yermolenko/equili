@@ -1,0 +1,72 @@
+scenario "After every command, each level and balance that changed is reported once, in a fixed order"
+fixture standard
+check   +levels +balances
+
+deposit A USDC 10000
+expect  deposit A USDC 10000
+expect  balance A USDC available=10000 locked=0
+deposit B ETH 2
+expect  deposit B ETH 2
+expect  balance B ETH available=2 locked=0
+
+# a resting order changes one level and one balance
+order   A buy 3000.00 1.0 gtc as=a1
+expect  accepted a1
+expect  rested a1 3000.00 1.0
+expect  level ETH/USDC bid 3000.00 qty=1.0 orders=1
+expect  balance A USDC available=6997 locked=3003
+
+order   A buy 3000.00 0.5 gtc as=a2
+expect  accepted a2
+expect  rested a2 3000.00 0.5
+expect  level ETH/USDC bid 3000.00 qty=1.5 orders=2
+expect  balance A USDC available=5495.5 locked=4504.5
+
+# one trade touches many balances: they come sorted by account, then asset (ETH is 1, USDC is 2)
+order   B sell 3000.00 1.2 ioc as=b1
+expect  accepted b1
+expect  trade 3000.00 1.0 maker=a1 taker=b1 maker-fee=0 taker-fee=3
+expect  done a1 Filled filled=1.0
+expect  trade 3000.00 0.2 maker=a2 taker=b1 maker-fee=0 taker-fee=0.6
+expect  done b1 Filled filled=1.2
+expect  level ETH/USDC bid 3000.00 qty=0.3 orders=1
+expect  balance A ETH available=1.2 locked=0
+expect  balance A USDC available=5499.1 locked=900.9
+expect  balance B ETH available=0.8 locked=0
+expect  balance B USDC available=3596.4 locked=0
+expect  balance FEE USDC available=3.6 locked=0
+
+# an Ioc that finds nothing locks and unlocks within one command, so no balance changed
+order   A buy 2000.00 0.1 ioc as=a3
+expect  accepted a3
+expect  done a3 IocRemainderCancelled filled=0
+
+# one cancel-all touches levels in both markets: by market, bids before asks, best price first
+order   A buy 60000.00 0.01 gtc market=BTC/USDC as=a4
+expect  accepted a4
+expect  rested a4 60000.00 0.01
+expect  level BTC/USDC bid 60000.00 qty=0.01 orders=1
+expect  balance A USDC available=4898.5 locked=1501.5
+order   A sell 3200.00 0.5 gtc as=a5
+expect  accepted a5
+expect  rested a5 3200.00 0.5
+expect  level ETH/USDC ask 3200.00 qty=0.5 orders=1
+expect  balance A ETH available=0.7 locked=0.5
+order   A sell 3100.00 0.5 gtc as=a6
+expect  accepted a6
+expect  rested a6 3100.00 0.5
+expect  level ETH/USDC ask 3100.00 qty=0.5 orders=1
+expect  balance A ETH available=0.2 locked=1
+
+cancel-all A
+expect  done a2 Cancelled filled=0.2
+expect  done a4 Cancelled filled=0
+expect  done a5 Cancelled filled=0
+expect  done a6 Cancelled filled=0
+expect  cancel-all-done A 4
+expect  level ETH/USDC bid 3000.00 qty=0 orders=0
+expect  level ETH/USDC ask 3100.00 qty=0 orders=0
+expect  level ETH/USDC ask 3200.00 qty=0 orders=0
+expect  level BTC/USDC bid 60000.00 qty=0 orders=0
+expect  balance A ETH available=1.2 locked=0
+expect  balance A USDC available=6400 locked=0

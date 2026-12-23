@@ -3,6 +3,7 @@
 #include "order.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <list>
 #include <map>
@@ -13,6 +14,14 @@
 
 namespace equili
 {
+	struct LevelChange
+	{
+		Side side{};
+		Price price{};
+		Quantity totalQuantity{};
+		std::uint32_t orderCount{};
+	};
+
 	class OrderBook
 	{
 	public:
@@ -29,6 +38,7 @@ namespace equili
 		const Order* BestOrder(Side) const;
 		void FillBest(Side, Quantity);
 		void ForEachOrder(Side, const std::function<bool(const Order&)>&) const;
+		std::vector<LevelChange> TakeChanges();
 
 	private:
 		struct Level
@@ -49,6 +59,16 @@ namespace equili
 
 		using Levels = std::map<Price, Level, BestFirst>;
 
+		struct LevelState
+		{
+			Quantity total{};
+			std::size_t orders{};
+
+			bool operator==(const LevelState&) const = default;
+		};
+
+		using Touched = std::map<Price, LevelState, BestFirst>;
+
 		struct Locator
 		{
 			Side side{};
@@ -59,9 +79,13 @@ namespace equili
 		Levels& SideLevels(Side);
 		const Levels& SideLevels(Side) const;
 		const Level* FindLevel(Side, Price) const;
+		LevelState StateOf(Side, Price) const;
+		void Touch(Side, Price);
 
 		Levels bids{BestFirst{Side::Buy}};
 		Levels asks{BestFirst{Side::Sell}};
 		std::unordered_map<OrderId, Locator> index{};
+		Touched touchedBids{BestFirst{Side::Buy}};
+		Touched touchedAsks{BestFirst{Side::Sell}};
 	};
 }

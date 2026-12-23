@@ -10,6 +10,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -232,6 +233,7 @@ namespace
 		void Assert(const std::vector<std::string>&);
 		void CheckAllExpected();
 		void CheckInvariants();
+		bool Checked(const equili::Event&) const;
 		equili::Address Account(const std::string&);
 		equili::OrderId OrderIdOf(const std::string&) const;
 		const equili::MarketConfig& MarketOfOrder(equili::OrderId) const;
@@ -257,6 +259,10 @@ namespace
 		equili::ChainEventId lastChainEventId{}; // and chain events 1, 2, 3 like the vault would
 		equili::Time now{}; // the time of the next command; it starts at 0 (spec 15.1)
 		std::uint64_t lastSeq{}; // every command gets the next seq: 1, 2, 3 (spec 7)
+		bool checkLevels{}; // spec 15.2: LevelChanged and BalanceChanged are only compared after check +levels / +balances
+		bool checkBalances{};
+		std::map<std::tuple<equili::MarketId, equili::Side, equili::Price>, std::pair<equili::Quantity, std::uint32_t>> levels{}; // the book as a consumer of LevelChanged sees it
+		std::map<std::pair<equili::Address, equili::AssetId>, equili::Balance> balances{}; // the balances as a consumer of BalanceChanged sees them
 		std::map<equili::MarketId, equili::Bps> takerFees{}; // each market's taker fee as it is now, the default maxfee
 	};
 
@@ -326,6 +332,16 @@ namespace
 		if (statement == "assert")
 		{
 			Assert(words);
+			return;
+		}
+		if (statement == "check") // check +levels, check +balances
+		{
+			for (std::size_t i{1}; i < words.size(); ++i)
+			{
+				if (words[i] == "+levels") checkLevels = true;
+				else if (words[i] == "+balances") checkBalances = true;
+				else throw std::runtime_error{"unknown check " + words[i]};
+			}
 			return;
 		}
 		if (statement == "time") // sets the time for the commands that follow, and sends nothing
@@ -486,9 +502,37 @@ namespace
 	{
 		pending = engine->TakeEvents();
 		next = 0;
+		int phase{}; // spec 12.2: the command's own events first, then LevelChanged, then BalanceChanged
+		std::optional<std::tuple<equili::MarketId, int, equili::Price>> lastLevel{};
+		std::optional<std::pair<equili::Address, equili::AssetId>> lastBalance{};
 		for (const equili::Event& event : pending)
 		{
-			if (const auto* accepted{std::get_if<equili::OrderAccepted>(&event)})
+			const int eventPhase{std::holds_alternative<equili::LevelChanged>(event) ? 1 : std::holds_alternative<equili::BalanceChanged>(event) ? 2 : 0};
+			if (eventPhase < phase) throw std::runtime_error{"the command's own events come first, then LevelChanged, then BalanceChanged"};
+			phase = eventPhase;
+
+			if (const auto* level{std::get_if<equili::LevelChanged>(&event)})
+			{
+				const bool bid{level->side == equili::Side::Buy};
+				const std::tuple<equili::MarketId, int, equili::Price> order{level->marketId, bid ? 0 : 1, bid ? -level->price : level->price}; // best price first
+				if (lastLevel.has_value() && order <= *lastLevel) throw std::runtime_error{"LevelChanged must be sorted by market, then bids before asks, then best price first"};
+				lastLevel = order;
+				const std::tuple<equili::MarketId, equili::Side, equili::Price> key{level->marketId, level->side, level->price};
+				const std::pair<equili::Quantity, std::uint32_t> now{level->totalQuantity, level->orderCount};
+				if (levels[key] == now) throw std::runtime_error{"a LevelChanged must report a real change"};
+				if (now.first == 0 && now.second == 0) levels.erase(key); // a removed level reports 0 and 0
+				else levels[key] = now;
+			}
+			else if (const auto* balance{std::get_if<equili::BalanceChanged>(&event)})
+			{
+				const std::pair<equili::Address, equili::AssetId> key{balance->account, balance->asset};
+				if (lastBalance.has_value() && key <= *lastBalance) throw std::runtime_error{"BalanceChanged must be sorted by account, then asset"};
+				lastBalance = key;
+				const equili::Balance now{.available = balance->available, .locked = balance->locked};
+				if (balances[key] == now) throw std::runtime_error{"a BalanceChanged must report a real change"};
+				balances[key] = now;
+			}
+			else if (const auto* accepted{std::get_if<equili::OrderAccepted>(&event)})
 			{
 				if (accepted->orderId != ++lastOrderId) throw std::runtime_error{"order ids must go 1, 2, 3 and so on, without gaps"};
 				orderMarkets[accepted->orderId] = accepted->marketId;
@@ -525,6 +569,7 @@ namespace
 	void ScenarioRunner::Expect(const std::vector<std::string>& words)
 	{
 		const std::string& kind{Word(words, 1)};
+		while (next < pending.size() && !Checked(pending[next])) ++next; // unchecked kinds are skipped
 		if (next >= pending.size()) throw std::runtime_error{"expected " + kind + ", but there are no more events"};
 		const equili::Event& event{pending[next++]};
 		bool matches{};
@@ -585,6 +630,25 @@ namespace
 		{
 			const auto* rejected{std::get_if<equili::CancelRejected>(&event)};
 			matches = rejected != nullptr && rejected->orderId == OrderIdOf(Word(words, 2));
+		}
+		else if (kind == "level")
+		{
+			const auto* changed{std::get_if<equili::LevelChanged>(&event)};
+			const equili::MarketConfig& market{Market(Word(words, 2))};
+			const std::map<std::string, std::string> options{Options(words, 5)};
+			const equili::Side side{Word(words, 3) == "bid" ? equili::Side::Buy : equili::Side::Sell};
+			matches = changed != nullptr && changed->marketId == market.id && changed->side == side && changed->price == ToTicks(Word(words, 4), market);
+			if (matches && options.contains("qty")) matches = changed->totalQuantity == ToLots(options.at("qty"), market);
+			if (matches && options.contains("orders")) matches = changed->orderCount == std::stoul(options.at("orders"));
+		}
+		else if (kind == "balance")
+		{
+			const auto* changed{std::get_if<equili::BalanceChanged>(&event)};
+			const AssetInfo& asset{Asset(Word(words, 3))};
+			const std::map<std::string, std::string> options{Options(words, 4)};
+			matches = changed != nullptr && changed->account == Account(Word(words, 2)) && changed->asset == asset.id;
+			if (matches && options.contains("available")) matches = changed->available == ToAtoms(options.at("available"), asset.decimals);
+			if (matches && options.contains("locked")) matches = changed->locked == ToAtoms(options.at("locked"), asset.decimals);
 		}
 		else if (kind == "market-fees")
 		{
@@ -665,8 +729,16 @@ namespace
 		}
 	}
 
+	bool ScenarioRunner::Checked(const equili::Event& event) const
+	{
+		if (std::holds_alternative<equili::LevelChanged>(event)) return checkLevels;
+		if (std::holds_alternative<equili::BalanceChanged>(event)) return checkBalances;
+		return true;
+	}
+
 	void ScenarioRunner::CheckAllExpected()
 	{
+		while (next < pending.size() && !Checked(pending[next])) ++next;
 		if (next < pending.size()) throw std::runtime_error{"the engine also reported " + Describe(pending[next]) + ", but no expect line matches it"};
 	}
 
@@ -678,21 +750,29 @@ namespace
 		}
 		std::map<std::pair<equili::Address, equili::AssetId>, equili::Amount> inOrders{}; // spec 10.2: locks match the resting orders
 		std::map<equili::Address, std::uint32_t> resting{}; // and the engine's open-order counts match them too
+		std::map<std::tuple<equili::MarketId, equili::Side, equili::Price>, std::pair<equili::Quantity, std::uint32_t>> book{}; // the real book, level by level
 		for (const auto& [symbol, market] : marketTable)
 		{
 			engine->Book(market.id)->ForEachOrder(equili::Side::Buy, [&](const equili::Order& order)
 			{
 				inOrders[{order.account, market.quoteAsset}] += equili::BuyLock(market, order.price, order.remaining, order.maxFeeBps);
 				++resting[order.account];
+				auto& level{book[{market.id, equili::Side::Buy, order.price}]};
+				level.first += order.remaining;
+				++level.second;
 				return true;
 			});
 			engine->Book(market.id)->ForEachOrder(equili::Side::Sell, [&](const equili::Order& order)
 			{
 				inOrders[{order.account, market.baseAsset}] += equili::BaseAmount(market, order.remaining);
 				++resting[order.account];
+				auto& level{book[{market.id, equili::Side::Sell, order.price}]};
+				level.first += order.remaining;
+				++level.second;
 				return true;
 			});
 		}
+		if (book != levels) throw std::runtime_error{"the LevelChanged events don't add up to the books"}; // spec 12.2: a consumer holds the exact book
 		for (const auto& [address, label] : accountLabels)
 		{
 			for (const auto& [symbol, asset] : assetTable)
@@ -700,6 +780,10 @@ namespace
 				if (engine->Balances().Get(address, asset.id).locked != inOrders[{address, asset.id}]) throw std::runtime_error{"the " + symbol + " locks of " + label + " don't match its orders"};
 			}
 			if (engine->OpenOrders(address) != resting[address]) throw std::runtime_error{"the open-order count of " + label + " doesn't match its orders"};
+			for (const auto& [symbol, asset] : assetTable)
+			{
+				if (engine->Balances().Get(address, asset.id) != balances[{address, asset.id}]) throw std::runtime_error{"the BalanceChanged events don't add up to the " + symbol + " balance of " + label};
+			}
 		}
 	}
 
@@ -755,6 +839,8 @@ namespace
 		if (const auto* e{std::get_if<equili::CancelAllDone>(&event)}) return "cancel-all-done " + account(e->account) + " " + std::to_string(e->cancelledCount);
 		if (const auto* e{std::get_if<equili::WithdrawalApproved>(&event)}) return "withdrawal " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset)) + (e->forced ? " forced" : "");
 		if (const auto* e{std::get_if<equili::WithdrawalRejected>(&event)}) return "withdrawal-rejected " + account(e->account) + " " + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::LevelChanged>(&event)}) return "level " + MarketSymbol(e->marketId) + (e->side == equili::Side::Buy ? " bid " : " ask ") + PriceText(e->price, MarketById(e->marketId)) + " qty=" + QuantityText(e->totalQuantity, MarketById(e->marketId)) + " orders=" + std::to_string(e->orderCount);
+		if (const auto* e{std::get_if<equili::BalanceChanged>(&event)}) return "balance " + account(e->account) + " " + AssetSymbol(e->asset) + " available=" + FromAtoms(e->available, Decimals(e->asset)) + " locked=" + FromAtoms(e->locked, Decimals(e->asset));
 		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event)}) return "market-fees " + MarketSymbol(e->marketId) + " taker=" + std::to_string(e->takerFeeBps) + " maker=" + std::to_string(e->makerFeeBps);
 		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return "market-status " + MarketSymbol(e->marketId) + " " + equili::Name(e->status);
 		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"admin-rejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);

@@ -88,6 +88,7 @@ namespace equili
 
 		AdvanceTime(command.timestamp);
 		std::visit([this](const auto& body) { Handle(body); }, command.body);
+		EmitChanges();
 	}
 
 	void MatchingEngine::Handle(const Init& init)
@@ -473,6 +474,21 @@ namespace equili
 	{
 		if (chainEventId != lastChainEventId + 1) Fatal("chain events must arrive in order, without gaps");
 		lastChainEventId = chainEventId;
+	}
+
+	void MatchingEngine::EmitChanges()
+	{
+		for (auto& [id, market] : markets)
+		{
+			for (const LevelChange& change : market.book.TakeChanges())
+			{
+				events.push_back(LevelChanged{.marketId = id, .side = change.side, .price = change.price, .totalQuantity = change.totalQuantity, .orderCount = change.orderCount});
+			}
+		}
+		for (const BalanceChange& change : ledger.TakeChanges())
+		{
+			events.push_back(BalanceChanged{.account = change.account, .asset = change.asset, .available = change.balance.available, .locked = change.balance.locked});
+		}
 	}
 
 	std::vector<Event> MatchingEngine::TakeEvents()

@@ -81,7 +81,12 @@ namespace
 			Send(equili::TimeAdvance{});
 		}
 
-		std::vector<equili::Event> TakeEvents() { return engine.TakeEvents(); }
+		std::vector<equili::Event> TakeEvents() // without LevelChanged and BalanceChanged, which most checks don't look at
+		{
+			std::vector<equili::Event> events{engine.TakeEvents()};
+			std::erase_if(events, [](const equili::Event& event) { return std::holds_alternative<equili::LevelChanged>(event) || std::holds_alternative<equili::BalanceChanged>(event); });
+			return events;
+		}
 		const equili::OrderBook* Book(const equili::MarketId id) const { return engine.Book(id); }
 		const equili::Ledger& Balances() const { return engine.Balances(); }
 		std::uint32_t OpenOrders(const equili::Address& account) const { return engine.OpenOrders(account); }
@@ -470,6 +475,40 @@ namespace
 		Check(done != nullptr && done->marketId == 77 && done->cancelledCount == 0, "CancelAll is never rejected, not even for a market that doesn't exist");
 	}
 
+	void TestChangeTracking()
+	{
+		equili::Ledger ledger{};
+		ledger.Credit(AddressOf(2), 1, 7);
+		ledger.Credit(AddressOf(1), 2, 100);
+		std::vector<equili::BalanceChange> balances{ledger.TakeChanges()};
+		Check(balances.size() == 2 && balances[0].account == AddressOf(1) && balances[1].account == AddressOf(2), "two new balances, sorted by account");
+		ledger.Lock(AddressOf(1), 2, 40);
+		ledger.Unlock(AddressOf(1), 2, 40);
+		Check(ledger.TakeChanges().empty(), "a lock and an unlock of the same amount change nothing");
+		ledger.Lock(AddressOf(1), 2, 40);
+		ledger.Unlock(AddressOf(1), 2, 10);
+		balances = ledger.TakeChanges();
+		Check(balances.size() == 1 && balances[0].balance == equili::Balance{.available = 70, .locked = 30}, "only the final state is reported");
+
+		equili::OrderBook book{};
+		const auto order{[](const equili::OrderId id, const equili::Side side, const equili::Price price)
+		{
+			return equili::Order{.id = id, .account = AddressOf(1), .side = side, .price = price, .quantity = 5, .remaining = 5};
+		}};
+		book.Add(order(1, equili::Side::Buy, 100));
+		book.Cancel(1);
+		Check(book.TakeChanges().empty(), "a level that comes and goes within one command");
+		book.Add(order(2, equili::Side::Sell, 105));
+		book.Add(order(3, equili::Side::Buy, 100));
+		book.Add(order(4, equili::Side::Sell, 104));
+		book.Add(order(5, equili::Side::Buy, 101));
+		const std::vector<equili::LevelChange> levels{book.TakeChanges()};
+		Check(levels.size() == 4 && levels[0].price == 101 && levels[1].price == 100 && levels[2].price == 104 && levels[3].price == 105, "bids best first, then asks best first");
+		book.FillBest(equili::Side::Sell, 5);
+		const std::vector<equili::LevelChange> filled{book.TakeChanges()};
+		Check(filled.size() == 1 && filled[0].price == 104 && filled[0].totalQuantity == 0 && filled[0].orderCount == 0, "a level that empties reports 0 and 0");
+	}
+
 	void TestCommands()
 	{
 		equili::MatchingEngine engine{};
@@ -585,6 +624,7 @@ int main()
 	TestOpenOrderLimit();
 	TestWithdraw();
 	TestCancelAll();
+	TestChangeTracking();
 	TestCommands();
 	TestFatal();
 

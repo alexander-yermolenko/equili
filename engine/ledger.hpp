@@ -3,6 +3,8 @@
 #include "types.hpp"
 
 #include <map>
+#include <utility>
+#include <vector>
 
 namespace equili
 {
@@ -10,6 +12,15 @@ namespace equili
 	{
 		Amount available{};
 		Amount locked{};
+
+		bool operator==(const Balance&) const = default;
+	};
+
+	struct BalanceChange
+	{
+		Address account{};
+		AssetId asset{};
+		Balance balance{};
 	};
 
 	class Ledger
@@ -25,8 +36,12 @@ namespace equili
 		bool HasAccount(const Address&) const;
 		Balance Get(const Address&, AssetId) const;
 		Amount Total(AssetId) const;
-	
+		std::vector<BalanceChange> TakeChanges();
+
 	private:
+		Balance& Touch(const Address&, AssetId);
+
 		std::map<Address, std::map<AssetId, Balance>> accounts{};
+		std::map<std::pair<Address, AssetId>, Balance> before{};
 	};
 }
