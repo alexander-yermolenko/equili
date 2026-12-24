@@ -98,7 +98,7 @@ namespace equili
 
 		config = init;
 		ledger.Open(config.feeAccount);
-		events.push_back(Initialized{.engineVersion = init.engineVersion});
+		Emit(Initialized{.engineVersion = init.engineVersion});
 	}
 
 	void MatchingEngine::Handle(const AddAsset& command)
@@ -109,7 +109,7 @@ namespace equili
 		if (id == 0 || !ValidSymbol(symbol) || decimals > 36) return AdminReject(type, RejectReason::InvalidAsset);
 
 		assets[id] = Asset{.id = id, .symbol = symbol, .decimals = decimals};
-		events.push_back(AssetAdded{.assetId = id, .symbol = symbol, .decimals = decimals});
+		Emit(AssetAdded{.assetId = id, .symbol = symbol, .decimals = decimals});
 	}
 
 	void MatchingEngine::Handle(const AddMarket& command)
@@ -128,7 +128,7 @@ namespace equili
 		Market& market{markets[config.id]};
 		market.config = config;
 		market.config.k = *k;
-		events.push_back(MarketAdded{.market = market.config});
+		Emit(MarketAdded{.market = market.config});
 	}
 
 	void MatchingEngine::Handle(const SetMarketStatus& command)
@@ -138,7 +138,7 @@ namespace equili
 		if (found == markets.end()) return AdminReject(CommandType::SetMarketStatus, RejectReason::UnknownMarket);
 
 		found->second.status = status;
-		events.push_back(MarketStatusChanged{.marketId = id, .status = status});
+		Emit(MarketStatusChanged{.marketId = id, .status = status});
 	}
 
 	void MatchingEngine::Handle(const SetMarketFees& command)
@@ -151,7 +151,7 @@ namespace equili
 
 		found->second.config.takerFeeBps = takerFeeBps;
 		found->second.config.makerFeeBps = makerFeeBps;
-		events.push_back(MarketFeesChanged{.marketId = id, .takerFeeBps = takerFeeBps, .makerFeeBps = makerFeeBps});
+		Emit(MarketFeesChanged{.marketId = id, .takerFeeBps = takerFeeBps, .makerFeeBps = makerFeeBps});
 	}
 
 	void MatchingEngine::AdvanceTime(const Time timestamp)
@@ -179,7 +179,7 @@ namespace equili
 		CheckChainEvent(chainEventId);
 		if (!assets.contains(asset) || amount == 0) Fatal("a deposit must be of a listed asset and more than 0");
 		ledger.Credit(account, asset, amount);
-		events.push_back(DepositCredited{.chainEventId = chainEventId, .account = account, .asset = asset, .amount = amount});
+		Emit(DepositCredited{.chainEventId = chainEventId, .account = account, .asset = asset, .amount = amount});
 	}
 
 	void MatchingEngine::Handle(const NewOrder& request)
@@ -226,7 +226,7 @@ namespace equili
 
 		taker.id = nextOrderId++;
 		RememberHash(taker.orderHash, taker.expiresAt);
-		events.push_back(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps, .expiresAt = taker.expiresAt, .orderHash = taker.orderHash, .clientOrderId = taker.clientOrderId});
+		Emit(OrderAccepted{.orderId = taker.id, .account = taker.account, .marketId = market.id, .side = taker.side, .timeInForce = request.timeInForce, .price = taker.price, .quantity = taker.quantity, .maxFeeBps = taker.maxFeeBps, .expiresAt = taker.expiresAt, .orderHash = taker.orderHash, .clientOrderId = taker.clientOrderId});
 		ledger.Lock(taker.account, lockAsset, lock);
 		Amount takerLocked{lock};
 
@@ -263,7 +263,7 @@ namespace equili
 				.makerOrderHash = maker->orderHash,
 				.takerOrderHash = taker.orderHash
 			};
-			events.push_back(trade);
+			Emit(trade);
 			Settle(market, trade);
 
 			const Amount takerPaid{taker.side == Side::Buy ? notional + trade.takerFee : base};
@@ -277,7 +277,7 @@ namespace equili
 
 			if (makerAfter.remaining == 0)
 			{
-				events.push_back(OrderDone{.orderId = maker->id, .account = maker->account, .marketId = market.id, .reason = DoneReason::Filled, .filled = maker->quantity, .remaining = 0});
+				Emit(OrderDone{.orderId = maker->id, .account = maker->account, .marketId = market.id, .reason = DoneReason::Filled, .filled = maker->quantity, .remaining = 0});
 				Untrack(market.id, *maker);
 			}
 			taker.remaining -= quantity;
@@ -289,14 +289,14 @@ namespace equili
 		{
 			book.Add(taker);
 			Track(market.id, taker);
-			events.push_back(OrderRested{.orderId = taker.id, .price = taker.price, .remaining = taker.remaining});
+			Emit(OrderRested{.orderId = taker.id, .price = taker.price, .remaining = taker.remaining});
 		}
 		else
 		{
 			DoneReason reason{DoneReason::IocRemainderCancelled};
 			if (taker.remaining == 0) reason = DoneReason::Filled;
 			else if (selfTrade) reason = DoneReason::SelfTradePrevented;
-			events.push_back(OrderDone{.orderId = taker.id, .account = taker.account, .marketId = market.id, .reason = reason, .filled = taker.quantity - taker.remaining, .remaining = taker.remaining});
+			Emit(OrderDone{.orderId = taker.id, .account = taker.account, .marketId = market.id, .reason = reason, .filled = taker.quantity - taker.remaining, .remaining = taker.remaining});
 		}
 
 		const Amount keep{rests ? LockRequirement(market, taker) : 0};
@@ -315,7 +315,7 @@ namespace equili
 			return;
 		}
 
-		events.push_back(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
+		Emit(CancelRejected{.account = account, .orderId = id, .reason = RejectReason::UnknownOrder});
 	}
 
 	void MatchingEngine::Handle(const ChainCancel& command)
@@ -334,7 +334,7 @@ namespace equili
 			Remove(market, *order, DoneReason::ChainCancelled);
 			break;
 		}
-		events.push_back(ChainCancelApplied{.chainEventId = chainEventId, .account = account, .orderHash = orderHash, .cancelledOrderId = cancelledId});
+		Emit(ChainCancelApplied{.chainEventId = chainEventId, .account = account, .orderHash = orderHash, .cancelledOrderId = cancelledId});
 	}
 
 	void MatchingEngine::Handle(const ChainWithdrawal& command)
@@ -346,14 +346,14 @@ namespace equili
 		RemoveAll(account, 0, DoneReason::ForcedExit);
 		const Amount approved{std::min(amount, ledger.Get(account, asset).available)};
 		if (approved > 0) ledger.Debit(account, asset, approved);
-		events.push_back(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = account, .asset = asset, .amount = approved, .forced = true});
+		Emit(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = account, .asset = asset, .amount = approved, .forced = true});
 	}
 
 	void MatchingEngine::Handle(const CancelAll& command)
 	{
 		const auto& [account, marketId]{command};
 		const std::uint32_t count{RemoveAll(account, marketId, DoneReason::Cancelled)};
-		events.push_back(CancelAllDone{.account = account, .marketId = marketId, .cancelledCount = count});
+		Emit(CancelAllDone{.account = account, .marketId = marketId, .cancelledCount = count});
 	}
 
 	void MatchingEngine::Handle(const WithdrawRequest& request)
@@ -364,7 +364,7 @@ namespace equili
 		if (ledger.Get(request.account, request.asset).available < request.amount) return Reject(request, RejectReason::InsufficientBalance);
 
 		ledger.Debit(request.account, request.asset, request.amount);
-		events.push_back(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = request.account, .asset = request.asset, .amount = request.amount, .forced = false});
+		Emit(WithdrawalApproved{.withdrawalId = nextWithdrawalId++, .account = request.account, .asset = request.asset, .amount = request.amount, .forced = false});
 	}
 
 	void MatchingEngine::Handle(const TimeAdvance&)
@@ -428,7 +428,7 @@ namespace equili
 		const Address account{order.account};
 		const AssetId asset{LockAsset(market.config, order.side)};
 		const Amount lock{LockRequirement(market.config, order)};
-		events.push_back(OrderDone{.orderId = id, .account = account, .marketId = market.config.id, .reason = reason, .filled = order.quantity - order.remaining, .remaining = order.remaining});
+		Emit(OrderDone{.orderId = id, .account = account, .marketId = market.config.id, .reason = reason, .filled = order.quantity - order.remaining, .remaining = order.remaining});
 		Untrack(market.config.id, order);
 		market.book.Cancel(id);
 		ledger.Unlock(account, asset, lock);
@@ -476,18 +476,23 @@ namespace equili
 		lastChainEventId = chainEventId;
 	}
 
+	void MatchingEngine::Emit(EventBody body)
+	{
+		events.push_back(Event{.seq = lastSeq, .body = std::move(body)});
+	}
+
 	void MatchingEngine::EmitChanges()
 	{
 		for (auto& [id, market] : markets)
 		{
 			for (const LevelChange& change : market.book.TakeChanges())
 			{
-				events.push_back(LevelChanged{.marketId = id, .side = change.side, .price = change.price, .totalQuantity = change.totalQuantity, .orderCount = change.orderCount});
+				Emit(LevelChanged{.marketId = id, .side = change.side, .price = change.price, .totalQuantity = change.totalQuantity, .orderCount = change.orderCount});
 			}
 		}
 		for (const BalanceChange& change : ledger.TakeChanges())
 		{
-			events.push_back(BalanceChanged{.account = change.account, .asset = change.asset, .available = change.balance.available, .locked = change.balance.locked});
+			Emit(BalanceChanged{.account = change.account, .asset = change.asset, .available = change.balance.available, .locked = change.balance.locked});
 		}
 	}
 
@@ -498,16 +503,16 @@ namespace equili
 
 	void MatchingEngine::Reject(const NewOrder& request, const RejectReason reason)
 	{
-		events.push_back(OrderRejected{.account = request.account, .marketId = request.marketId, .orderHash = request.orderHash, .clientOrderId = request.clientOrderId, .reason = reason});
+		Emit(OrderRejected{.account = request.account, .marketId = request.marketId, .orderHash = request.orderHash, .clientOrderId = request.clientOrderId, .reason = reason});
 	}
 
 	void MatchingEngine::Reject(const WithdrawRequest& request, const RejectReason reason)
 	{
-		events.push_back(WithdrawalRejected{.account = request.account, .asset = request.asset, .amount = request.amount, .requestId = request.requestId, .reason = reason});
+		Emit(WithdrawalRejected{.account = request.account, .asset = request.asset, .amount = request.amount, .requestId = request.requestId, .reason = reason});
 	}
 
 	void MatchingEngine::AdminReject(const CommandType command, const RejectReason reason)
 	{
-		events.push_back(AdminRejected{.commandType = command, .reason = reason});
+		Emit(AdminRejected{.commandType = command, .reason = reason});
 	}
 }

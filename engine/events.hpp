@@ -12,6 +12,8 @@ namespace equili
 	struct Initialized
 	{
 		std::uint32_t engineVersion{};
+
+		bool operator==(const Initialized&) const = default;
 	};
 
 	struct AssetAdded
@@ -19,17 +21,23 @@ namespace equili
 		AssetId assetId{};
 		std::string symbol{};
 		std::uint8_t decimals{};
+
+		bool operator==(const AssetAdded&) const = default;
 	};
 
 	struct MarketAdded
 	{
 		MarketConfig market{};
+
+		bool operator==(const MarketAdded&) const = default;
 	};
 
 	struct MarketStatusChanged
 	{
 		MarketId marketId{};
 		MarketStatus status{};
+
+		bool operator==(const MarketStatusChanged&) const = default;
 	};
 
 	struct MarketFeesChanged
@@ -37,12 +45,16 @@ namespace equili
 		MarketId marketId{};
 		Bps takerFeeBps{};
 		Bps makerFeeBps{};
+
+		bool operator==(const MarketFeesChanged&) const = default;
 	};
 
 	struct AdminRejected
 	{
 		CommandType commandType{};
 		RejectReason reason{};
+
+		bool operator==(const AdminRejected&) const = default;
 	};
 
 	struct DepositCredited
@@ -51,6 +63,8 @@ namespace equili
 		Address account{};
 		AssetId asset{};
 		Amount amount{};
+
+		bool operator==(const DepositCredited&) const = default;
 	};
 
 	struct OrderAccepted
@@ -66,6 +80,8 @@ namespace equili
 		Time expiresAt{};
 		Hash orderHash{};
 		std::uint64_t clientOrderId{};
+
+		bool operator==(const OrderAccepted&) const = default;
 	};
 
 	struct OrderRejected
@@ -75,6 +91,8 @@ namespace equili
 		Hash orderHash{};
 		std::uint64_t clientOrderId{};
 		RejectReason reason{};
+
+		bool operator==(const OrderRejected&) const = default;
 	};
 
 	struct OrderRested
@@ -82,6 +100,8 @@ namespace equili
 		OrderId orderId{};
 		Price price{};
 		Quantity remaining{};
+
+		bool operator==(const OrderRested&) const = default;
 	};
 
 	struct OrderDone
@@ -92,6 +112,8 @@ namespace equili
 		DoneReason reason{};
 		Quantity filled{};
 		Quantity remaining{};
+
+		bool operator==(const OrderDone&) const = default;
 	};
 
 	struct CancelRejected
@@ -99,6 +121,8 @@ namespace equili
 		Address account{};
 		OrderId orderId{};
 		RejectReason reason{};
+
+		bool operator==(const CancelRejected&) const = default;
 	};
 
 	struct ChainCancelApplied
@@ -107,6 +131,8 @@ namespace equili
 		Address account{};
 		Hash orderHash{};
 		OrderId cancelledOrderId{};
+
+		bool operator==(const ChainCancelApplied&) const = default;
 	};
 
 	struct CancelAllDone
@@ -114,6 +140,8 @@ namespace equili
 		Address account{};
 		MarketId marketId{};
 		std::uint32_t cancelledCount{};
+
+		bool operator==(const CancelAllDone&) const = default;
 	};
 
 	struct WithdrawalApproved
@@ -123,6 +151,8 @@ namespace equili
 		AssetId asset{};
 		Amount amount{};
 		bool forced{};
+
+		bool operator==(const WithdrawalApproved&) const = default;
 	};
 
 	struct WithdrawalRejected
@@ -132,6 +162,8 @@ namespace equili
 		Amount amount{};
 		std::uint64_t requestId{};
 		RejectReason reason{};
+
+		bool operator==(const WithdrawalRejected&) const = default;
 	};
 
 	struct LevelChanged
@@ -141,6 +173,8 @@ namespace equili
 		Price price{};
 		Quantity totalQuantity{};
 		std::uint32_t orderCount{};
+
+		bool operator==(const LevelChanged&) const = default;
 	};
 
 	struct BalanceChanged
@@ -149,9 +183,19 @@ namespace equili
 		AssetId asset{};
 		Amount available{};
 		Amount locked{};
+
+		bool operator==(const BalanceChanged&) const = default;
 	};
 
-	using Event = std::variant<Initialized, AssetAdded, MarketAdded, MarketStatusChanged, MarketFeesChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, ChainCancelApplied, WithdrawalApproved, WithdrawalRejected, LevelChanged, BalanceChanged>;
+	using EventBody = std::variant<Initialized, AssetAdded, MarketAdded, MarketStatusChanged, MarketFeesChanged, AdminRejected, DepositCredited, OrderAccepted, OrderRejected, Trade, OrderRested, OrderDone, CancelRejected, CancelAllDone, ChainCancelApplied, WithdrawalApproved, WithdrawalRejected, LevelChanged, BalanceChanged>;
+
+	struct Event
+	{
+		std::uint64_t seq{};
+		EventBody body{};
+
+		bool operator==(const Event&) const = default;
+	};
 
 	const char* Name(RejectReason);
 	const char* Name(DoneReason);

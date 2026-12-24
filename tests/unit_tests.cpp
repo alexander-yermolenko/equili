@@ -1,6 +1,7 @@
 #include "codec.hpp"
 #include "journal.hpp"
 #include "matching_engine.hpp"
+#include "sequencer.hpp"
 #include "units.hpp"
 
 #include <algorithm>
@@ -92,7 +93,7 @@ namespace
 		std::vector<equili::Event> TakeEvents() // without LevelChanged and BalanceChanged, which most checks don't look at
 		{
 			std::vector<equili::Event> events{engine.TakeEvents()};
-			std::erase_if(events, [](const equili::Event& event) { return std::holds_alternative<equili::LevelChanged>(event) || std::holds_alternative<equili::BalanceChanged>(event); });
+			std::erase_if(events, [](const equili::Event& event) { return std::holds_alternative<equili::LevelChanged>(event.body) || std::holds_alternative<equili::BalanceChanged>(event.body); });
 			return events;
 		}
 		const equili::OrderBook* Book(const equili::MarketId id) const { return engine.Book(id); }
@@ -132,12 +133,12 @@ namespace
 	{
 		if (events.size() != 1) return std::to_string(events.size()) + " events";
 		const equili::Event& event{events.front()};
-		if (const auto* e{std::get_if<equili::AssetAdded>(&event)}) return "AssetAdded " + e->symbol;
-		if (const auto* e{std::get_if<equili::MarketAdded>(&event)}) return "MarketAdded k=" + equili::ToString(e->market.k);
-		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event)}) return "MarketFeesChanged " + std::to_string(e->takerFeeBps) + "/" + std::to_string(e->makerFeeBps);
-		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return std::string{"MarketStatusChanged "} + equili::Name(e->status);
-		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"AdminRejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
-		if (const auto* e{std::get_if<equili::OrderRejected>(&event)}) return std::string{"OrderRejected "} + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::AssetAdded>(&event.body)}) return "AssetAdded " + e->symbol;
+		if (const auto* e{std::get_if<equili::MarketAdded>(&event.body)}) return "MarketAdded k=" + equili::ToString(e->market.k);
+		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event.body)}) return "MarketFeesChanged " + std::to_string(e->takerFeeBps) + "/" + std::to_string(e->makerFeeBps);
+		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event.body)}) return std::string{"MarketStatusChanged "} + equili::Name(e->status);
+		if (const auto* e{std::get_if<equili::AdminRejected>(&event.body)}) return std::string{"AdminRejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::OrderRejected>(&event.body)}) return std::string{"OrderRejected "} + equili::Name(e->reason);
 		return "another event";
 	}
 
@@ -147,19 +148,24 @@ namespace
 		Check(actual == expected, what + ": expected " + expected + ", got " + actual);
 	}
 
-	void ExpectFatal(const std::function<void()>& action, const std::string& what) // spec 14: the engine must stop
+	void ExpectFatal(const std::function<void()>& action, const std::string& what, const std::string& saying = "") // spec 14: the engine must stop
 	{
+		const std::filesystem::path printed{std::filesystem::temp_directory_path() / ("equili_fatal_" + std::to_string(getpid()) + ".txt")};
 		std::cout.flush(); // the child gets a copy of everything still in the buffer, and would print it a second time
 		const pid_t child{fork()}; // a copy of this process runs the action, so this one survives to check how it ended
 		if (child == 0)
 		{
-			if (std::freopen("/dev/null", "w", stderr) == nullptr) std::_Exit(2); // keep the expected FATAL line out of the output
+			if (std::freopen(printed.c_str(), "w", stderr) == nullptr) std::_Exit(2); // the expected FATAL line goes to a file, out of the output, where the check can read it
 			action();
 			std::_Exit(0); // the engine carried on: that's the bug this check is looking for
 		}
 		int status{};
 		waitpid(child, &status, 0);
-		Check(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, what + ": the engine should have stopped with Fatal");
+		std::ifstream file{printed};
+		const std::string message{std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{}};
+		std::filesystem::remove(printed);
+		const bool said{message.find(saying) != std::string::npos};
+		Check(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT && said, what + ": the engine should have stopped with Fatal" + (saying.empty() ? "" : ", saying \"" + saying + "\", not \"" + message + "\""));
 	}
 
 	void TestUnitFactor()
@@ -275,7 +281,7 @@ namespace
 		Expect(engine, "OrderRejected UnknownAccount", "once the market is open, the account is checked");
 		engine.Submit(order);
 		const std::vector<equili::Event> events{engine.TakeEvents()};
-		Check(events.size() == 2 && std::holds_alternative<equili::OrderAccepted>(events[0]) && std::holds_alternative<equili::OrderRested>(events[1]), "the open market takes the order");
+		Check(events.size() == 2 && std::holds_alternative<equili::OrderAccepted>(events[0].body) && std::holds_alternative<equili::OrderRested>(events[1].body), "the open market takes the order");
 	}
 
 	void TestMarketFees()
@@ -306,7 +312,7 @@ namespace
 		{
 			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = maxFeeBps, .expiresAt = 86'400'000, .orderHash = HashOf(hash)});
 			const std::vector<equili::Event> events{engine.TakeEvents()};
-			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front().body)}) return std::string{equili::Name(rejected->reason)};
 			return std::string{"accepted"};
 		}};
 		Check(submit(1, 29) == "FeeLimitTooLow", "a rejected change leaves the fees as they were, so 30 still applies");
@@ -329,7 +335,7 @@ namespace
 		{
 			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Ioc, .price = 300'000, .quantity = quantity, .maxFeeBps = maxFeeBps, .expiresAt = expiresAt, .orderHash = HashOf(++hashes)});
 			const std::vector<equili::Event> events{engine.TakeEvents()};
-			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front().body)}) return std::string{equili::Name(rejected->reason)};
 			return std::string{"accepted"};
 		}};
 		const equili::Time lifetime{2'592'000'000};
@@ -359,14 +365,14 @@ namespace
 		{
 			engine.Submit({.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Ioc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = expiresAt, .orderHash = HashOf(hash)});
 			const std::vector<equili::Event> events{engine.TakeEvents()};
-			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front().body)}) return std::string{equili::Name(rejected->reason)};
 			return std::string{"accepted"};
 		}};
 		const auto chainCancel{[&](const equili::ChainEventId id, const std::uint8_t hash, const equili::Time expiresAt) // the cancelled order id, or 0
 		{
 			engine.ChainCancel(id, AddressOf(1), HashOf(hash), expiresAt);
 			const std::vector<equili::Event> events{engine.TakeEvents()};
-			const auto* applied{std::get_if<equili::ChainCancelApplied>(&events.back())};
+			const auto* applied{std::get_if<equili::ChainCancelApplied>(&events.back().body)};
 			return applied == nullptr ? equili::OrderId{999} : applied->cancelledOrderId;
 		}};
 
@@ -414,8 +420,8 @@ namespace
 		{
 			engine.Submit({.account = AddressOf(account), .marketId = market, .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity, .maxFeeBps = 10, .expiresAt = time + 86'400'000, .orderHash = HashOf(hash == 0 ? ++hashes : hash)});
 			const std::vector<equili::Event> events{engine.TakeEvents()};
-			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front())}) return std::string{equili::Name(rejected->reason)};
-			lastAccepted = std::get<equili::OrderAccepted>(events.front()).orderId;
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front().body)}) return std::string{equili::Name(rejected->reason)};
+			lastAccepted = std::get<equili::OrderAccepted>(events.front().body).orderId;
 			return std::string{"accepted"};
 		}};
 
@@ -459,8 +465,8 @@ namespace
 			engine.Withdraw({.account = AddressOf(account), .asset = asset, .amount = amount, .requestId = 7});
 			const std::vector<equili::Event> events{engine.TakeEvents()};
 			if (events.size() != 1) return std::to_string(events.size()) + " events";
-			if (const auto* e{std::get_if<equili::WithdrawalApproved>(&events.front())}) return "approved #" + std::to_string(e->withdrawalId) + " " + equili::ToString(e->amount);
-			if (const auto* e{std::get_if<equili::WithdrawalRejected>(&events.front())}) return std::string{equili::Name(e->reason)} + (e->requestId == 7 ? "" : " without its requestId");
+			if (const auto* e{std::get_if<equili::WithdrawalApproved>(&events.front().body)}) return "approved #" + std::to_string(e->withdrawalId) + " " + equili::ToString(e->amount);
+			if (const auto* e{std::get_if<equili::WithdrawalRejected>(&events.front().body)}) return std::string{equili::Name(e->reason)} + (e->requestId == 7 ? "" : " without its requestId");
 			return std::string{"another event"};
 		}};
 
@@ -479,7 +485,7 @@ namespace
 		TestEngine engine{};
 		engine.CancelAll(AddressOf(1), 77);
 		const std::vector<equili::Event> events{engine.TakeEvents()};
-		const auto* done{events.size() == 1 ? std::get_if<equili::CancelAllDone>(&events.front()) : nullptr};
+		const auto* done{events.size() == 1 ? std::get_if<equili::CancelAllDone>(&events.front().body) : nullptr};
 		Check(done != nullptr && done->marketId == 77 && done->cancelledCount == 0, "CancelAll is never rejected, not even for a market that doesn't exist");
 	}
 
@@ -522,14 +528,14 @@ namespace
 		equili::MatchingEngine engine{};
 		engine.Apply({.seq = 1, .timestamp = 0, .body = StandardInit()});
 		const std::vector<equili::Event> events{engine.TakeEvents()};
-		const auto* initialized{events.size() == 1 ? std::get_if<equili::Initialized>(&events.front()) : nullptr};
+		const auto* initialized{events.size() == 1 ? std::get_if<equili::Initialized>(&events.front().body) : nullptr};
 		Check(initialized != nullptr && initialized->engineVersion == equili::EngineVersion, "Init emits Initialized with the engine version");
 		Check(engine.Balances().HasAccount(FeeAccount()), "Init creates the fee account");
 
 		engine.Apply({.seq = 2, .timestamp = 0, .body = equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}});
 		engine.Apply({.seq = 3, .timestamp = 5'000, .body = equili::WithdrawRequest{.account = FeeAccount(), .asset = 2, .amount = 1}});
 		const std::vector<equili::Event> withdrawal{engine.TakeEvents()};
-		const auto* rejected{withdrawal.size() == 2 ? std::get_if<equili::WithdrawalRejected>(&withdrawal.back()) : nullptr};
+		const auto* rejected{withdrawal.size() == 2 ? std::get_if<equili::WithdrawalRejected>(&withdrawal.back().body) : nullptr};
 		Check(rejected != nullptr && rejected->reason == equili::RejectReason::InsufficientBalance, "so the fee account is known before it earns anything");
 	}
 
@@ -838,15 +844,129 @@ namespace
 		ExpectFatal([]
 		{
 			const equili::JournalWriter writer{"/no/such/folder/journal.eqj", equili::JournalContents{}};
-		}, "a journal that can't be opened");
+		}, "a journal that can't be opened", "can't open the journal");
 		const std::filesystem::path untouched{std::filesystem::temp_directory_path() / ("equili_untouched_" + std::to_string(getpid()) + ".eqj")};
 		std::filesystem::remove(untouched);
 		ExpectFatal([untouched]
 		{
 			const equili::JournalWriter writer{untouched, equili::JournalContents{.status = equili::JournalStatus::Damaged}};
-		}, "a writer for a damaged journal");
+		}, "a writer for a damaged journal", "the journal is damaged: a person has to look at it first");
 		Check(!std::filesystem::exists(untouched), "a damaged journal is refused before any file is touched");
 		std::filesystem::remove(untouched);
+	}
+
+	void WriteFile(const std::filesystem::path& path, const equili::Bytes& bytes)
+	{
+		std::ofstream file{path, std::ios::binary | std::ios::trunc};
+		file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+	}
+
+	void TestEventSeq() // spec 7: every event a command causes carries its seq, the sweep's and the changes' too
+	{
+		equili::MatchingEngine engine{};
+		std::uint64_t seq{};
+		const auto apply{[&](const equili::CommandBody& body, const equili::Time at)
+		{
+			engine.Apply({.seq = ++seq, .timestamp = at, .body = body});
+			return engine.TakeEvents();
+		}};
+		const auto allCarry{[&](const std::vector<equili::Event>& events)
+		{
+			return !events.empty() && std::ranges::all_of(events, [&](const equili::Event& event) { return event.seq == seq; });
+		}};
+		Check(allCarry(apply(StandardInit(), 0)), "Initialized carries seq 1");
+		apply(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18}, 0);
+		apply(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}, 0);
+		apply(equili::AddMarket{.market = ethUsdc}, 0);
+		apply(equili::SetMarketStatus{.marketId = 1, .status = equili::MarketStatus::Open}, 0);
+		Check(allCarry(apply(equili::Deposit{.chainEventId = 1, .account = AddressOf(1), .asset = 2, .amount = equili::Pow10(10)}, 0)), "DepositCredited and its BalanceChanged carry the deposit's seq");
+		const std::vector<equili::Event> resting{apply(equili::NewOrder{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = 200'000, .orderHash = HashOf(1)}, 0)};
+		Check(resting.size() == 4 && allCarry(resting), "OrderAccepted, OrderRested, LevelChanged and BalanceChanged all carry the order's seq");
+		const std::vector<equili::Event> swept{apply(equili::TimeAdvance{}, 150'000)}; // the order's effective expiry is 200,000 - 60,000
+		const bool expired{!swept.empty() && std::holds_alternative<equili::OrderDone>(swept.front().body)};
+		Check(expired && allCarry(swept) && swept.front().seq == 8, "an order that expires in the sweep is reported with the seq of the command whose time expired it");
+	}
+
+	void TestSequencer()
+	{
+		const std::filesystem::path path{std::filesystem::temp_directory_path() / ("equili_sequencer_" + std::to_string(getpid()) + ".eqj")};
+		std::filesystem::remove(path);
+		std::vector<equili::Event> everything{};
+		const auto keep{[&](const std::vector<equili::Event>& events)
+		{
+			everything.insert(everything.end(), events.begin(), events.end());
+			return events;
+		}};
+		const equili::NewOrder bid{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = 86'400'000, .orderHash = HashOf(1)};
+		{
+			equili::Sequencer sequencer{path};
+			Check(sequencer.LastSeq() == 0 && sequencer.TakeReplayed().empty(), "a sequencer on a new journal has nothing to replay");
+			const std::vector<equili::Event> init{keep(sequencer.Submit(StandardInit(), 1'000))};
+			Check(init.size() == 1 && init[0].seq == 1 && std::holds_alternative<equili::Initialized>(init[0].body), "Submit gives a command the next seq and returns its events");
+			keep(sequencer.Submit(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18}, 2'000));
+			keep(sequencer.Submit(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}, 3'000));
+			keep(sequencer.Submit(equili::AddMarket{.market = ethUsdc}, 4'000));
+			keep(sequencer.Submit(equili::SetMarketStatus{.marketId = 1, .status = equili::MarketStatus::Open}, 5'000));
+			keep(sequencer.Submit(equili::Deposit{.chainEventId = 1, .account = AddressOf(1), .asset = 2, .amount = equili::Pow10(10)}, 6'000));
+			const std::vector<equili::Event> placed{keep(sequencer.Submit(bid, 5'500))}; // the clock stepped back half a second
+			Check(placed.size() == 4 && placed[0].seq == 7, "an order sent with a clock that stepped back is still taken: the engine never sees time go back");
+		}
+		const equili::JournalContents journal{equili::ReadJournal(path)};
+		const bool allThere{journal.status == equili::JournalStatus::Complete && journal.commands.size() == 7 && journal.commands.back().seq == 7};
+		Check(allThere && journal.commands.back().timestamp == 6'000, "every command is in the journal, and the one whose clock stepped back kept the time of the one before");
+		{
+			equili::Sequencer restarted{path};
+			Check(restarted.LastSeq() == 7, "a restarted sequencer carries on from the journal's last seq");
+			Check(restarted.TakeReplayed() == everything, "the replay gives back every event, seq and all, exactly as they first came");
+			Check(restarted.TakeReplayed().empty(), "and hands them over only once");
+			const equili::Balance usdc{restarted.Engine().Balances().Get(AddressOf(1), 2)};
+			Check(restarted.Engine().OpenOrders(AddressOf(1)) == 1 && usdc.locked > 0 && usdc.available + usdc.locked == equili::Pow10(10), "the replayed engine has the resting order and its lock");
+			const std::vector<equili::Event> cancelled{restarted.Submit(equili::CancelAll{.account = AddressOf(1), .marketId = 1}, 500)}; // and the clock is far behind after the restart
+			Check(!cancelled.empty() && cancelled.front().seq == 8 && restarted.LastSeq() == 8, "the first command after a restart gets the next seq");
+		}
+		Check(equili::ReadJournal(path).commands.back().timestamp == 6'000, "a restarted sequencer remembers the last time too, so a clock that's behind can't take the engine back");
+
+		std::filesystem::resize_file(path, std::filesystem::file_size(path) - 3); // a crash while the CancelAll was being written
+		{
+			equili::Sequencer recovered{path};
+			Check(recovered.LastSeq() == 7 && recovered.Engine().OpenOrders(AddressOf(1)) == 1, "after a crash mid-record, the torn command never happened: the order still rests");
+			const std::vector<equili::Event> again{recovered.Submit(equili::CancelAll{.account = AddressOf(1), .marketId = 1}, 7'000)};
+			Check(!again.empty() && again.front().seq == 8, "the client sends it again, and it gets the seq the torn one had");
+		}
+		const equili::JournalContents afterCrash{equili::ReadJournal(path)};
+		Check(afterCrash.status == equili::JournalStatus::Complete && afterCrash.commands.size() == 8, "the torn record was cut off before the new one was written");
+
+		std::filesystem::remove(path);
+		{
+			equili::JournalWriter writer{path, equili::JournalContents{}};
+			writer.Append({.seq = 1, .timestamp = 0, .body = StandardInit()});
+			writer.Append({.seq = 2, .timestamp = 0, .body = equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18}});
+			writer.Append({.seq = 3, .timestamp = 0, .body = equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}});
+		}
+		equili::Bytes damaged{FileBytes(path)};
+		damaged[equili::JournalHeader.size() + equili::RecordHeaderSize + 5] ^= 0x01; // inside the first record, with two records after it
+		WriteFile(path, damaged);
+		ExpectFatal([path]
+		{
+			const equili::Sequencer sequencer{path};
+		}, "a sequencer on a damaged journal", "the journal is damaged, byte 8: a record fails its checksum");
+		Check(FileBytes(path) == damaged, "a damaged journal is left exactly as it was, for a person to look at");
+
+		std::filesystem::remove(path);
+		{
+			equili::JournalWriter writer{path, equili::JournalContents{}};
+			writer.Append({.seq = 1, .timestamp = 0, .body = StandardInit()});
+			writer.Append({.seq = 3, .timestamp = 0, .body = equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18}});
+		}
+		equili::Bytes gap{FileBytes(path)};
+		gap.resize(gap.size() + 5); // and a torn tail, which a writer would cut off
+		WriteFile(path, gap);
+		ExpectFatal([path]
+		{
+			const equili::Sequencer sequencer{path};
+		}, "a sequencer replaying a journal with a seq missing", "commands must arrive in seq order");
+		Check(FileBytes(path) == gap, "a replay that stops leaves the journal untouched: the writer only opens it after the replay has worked");
+		std::filesystem::remove(path);
 	}
 
 	void TestFatal()
@@ -952,6 +1072,8 @@ int main()
 	TestCommands();
 	TestCodec();
 	TestJournal();
+	TestEventSeq();
+	TestSequencer();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

@@ -1,6 +1,7 @@
 #include "codec.hpp"
 #include "journal.hpp"
 #include "matching_engine.hpp"
+#include "sequencer.hpp"
 #include "units.hpp"
 
 #include <cstdint>
@@ -242,12 +243,15 @@ namespace
 		void Execute(const std::vector<std::string>&);
 		void SendOrder(const std::vector<std::string>&);
 		void Send(const equili::CommandBody&);
+		std::vector<equili::Event> Drain();
 		void TakeEvents(const std::string&);
 		void Expect(const std::vector<std::string>&);
 		void Assert(const std::vector<std::string>&);
 		void CheckAllExpected();
 		void CheckInvariants();
 		void CheckJournal();
+		void CheckReplay();
+		void CheckSameState(const equili::MatchingEngine&) const;
 		bool Checked(const equili::Event&) const;
 		equili::Address Account(const std::string&);
 		equili::OrderId OrderIdOf(const std::string&) const;
@@ -258,6 +262,7 @@ namespace
 		std::optional<equili::JournalWriter> journal{}; // every command goes in here before the engine applies it
 		std::filesystem::path journalPath{};
 		std::vector<equili::Command> sent{}; // what the journal must give back
+		std::vector<equili::Event> history{}; // every event the engine produced, which a replay must produce again
 		std::map<std::string, equili::Address> accounts{}; // label -> address, in order of first use
 		std::map<equili::Address, std::string> accountLabels{}; // address -> label, for messages
 		std::map<std::string, equili::OrderId> orders{}; // as=label -> orderId
@@ -315,6 +320,7 @@ namespace
 		{
 			CheckAllExpected(); // the end of the file closes the last command's expectations
 			CheckJournal();
+			CheckReplay();
 		}
 		catch (const std::exception& error)
 		{
@@ -343,20 +349,25 @@ namespace
 			std::filesystem::remove(journalPath);
 			journal.emplace(journalPath, equili::JournalContents{}); // a new engine gets a new journal
 			sent.clear();
+			history.clear();
 			engine.emplace();
-			Send(equili::Init{.engineVersion = equili::EngineVersion, .feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}); // spec 4.4
-			Send(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18});
-			Send(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6});
-			Send(equili::AddAsset{.assetId = 3, .symbol = "BTC", .decimals = 8});
-			Send(Listing(ethUsdc));
-			Send(Listing(btcUsdc));
-			Send(equili::SetMarketStatus{.marketId = ethUsdc.id, .status = equili::MarketStatus::Open});
-			Send(equili::SetMarketStatus{.marketId = btcUsdc.id, .status = equili::MarketStatus::Open});
-			for (const auto& [symbol, market] : marketTable) takerFees[market.id] = market.takerFeeBps;
-			for (const equili::Event& event : engine->TakeEvents()) // not compared (spec 15.2), but none may fail
+			const auto setUp{[this](const equili::CommandBody& body)
 			{
-				if (const auto* rejected{std::get_if<equili::AdminRejected>(&event)}) throw std::runtime_error{std::string{"the engine rejected the fixture: "} + equili::Name(rejected->commandType) + " " + equili::Name(rejected->reason)};
-			}
+				Send(body);
+				for (const equili::Event& event : Drain()) // not compared (spec 15.2), but none may fail
+				{
+					if (const auto* rejected{std::get_if<equili::AdminRejected>(&event.body)}) throw std::runtime_error{std::string{"the engine rejected the fixture: "} + equili::Name(rejected->commandType) + " " + equili::Name(rejected->reason)};
+				}
+			}};
+			setUp(equili::Init{.engineVersion = equili::EngineVersion, .feeAccount = fee, .expiryMarginMs = 60'000, .maxOrderLifetimeMs = 2'592'000'000, .maxOpenOrders = 1'000}); // spec 4.4
+			setUp(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18});
+			setUp(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6});
+			setUp(equili::AddAsset{.assetId = 3, .symbol = "BTC", .decimals = 8});
+			setUp(Listing(ethUsdc));
+			setUp(Listing(btcUsdc));
+			setUp(equili::SetMarketStatus{.marketId = ethUsdc.id, .status = equili::MarketStatus::Open});
+			setUp(equili::SetMarketStatus{.marketId = btcUsdc.id, .status = equili::MarketStatus::Open});
+			for (const auto& [symbol, market] : marketTable) takerFees[market.id] = market.takerFeeBps;
 			return;
 		}
 		if (!engine) throw std::runtime_error{"the scenario must start with fixture standard"};
@@ -403,7 +414,7 @@ namespace
 			TakeEvents("");
 			for (const equili::Event& event : pending)
 			{
-				const auto* credited{std::get_if<equili::DepositCredited>(&event)};
+				const auto* credited{std::get_if<equili::DepositCredited>(&event.body)};
 				if (credited != nullptr && credited->chainEventId != lastChainEventId) throw std::runtime_error{"DepositCredited must echo its chainEventId"};
 			}
 		}
@@ -415,7 +426,7 @@ namespace
 			TakeEvents("");
 			for (const equili::Event& event : pending)
 			{
-				const auto* applied{std::get_if<equili::ChainCancelApplied>(&event)};
+				const auto* applied{std::get_if<equili::ChainCancelApplied>(&event.body)};
 				if (applied != nullptr && (applied->chainEventId != lastChainEventId || applied->orderHash != found->second.hash)) throw std::runtime_error{"ChainCancelApplied must echo its chainEventId and hash"};
 			}
 		}
@@ -433,7 +444,7 @@ namespace
 			TakeEvents("");
 			for (const equili::Event& event : pending) // a rejection must echo the request
 			{
-				const auto* rejected{std::get_if<equili::WithdrawalRejected>(&event)};
+				const auto* rejected{std::get_if<equili::WithdrawalRejected>(&event.body)};
 				if (rejected != nullptr && (rejected->account != request.account || rejected->asset != request.asset || rejected->amount != request.amount || rejected->requestId != request.requestId)) throw std::runtime_error{"WithdrawalRejected must echo the request"};
 			}
 		}
@@ -448,7 +459,7 @@ namespace
 			TakeEvents("");
 			for (const equili::Event& event : pending)
 			{
-				const auto* done{std::get_if<equili::CancelAllDone>(&event)};
+				const auto* done{std::get_if<equili::CancelAllDone>(&event.body)};
 				if (done != nullptr && done->marketId != marketId) throw std::runtime_error{"CancelAllDone must echo its marketId"};
 			}
 		}
@@ -517,8 +528,8 @@ namespace
 		TakeEvents(label);
 		for (const equili::Event& event : pending) // the order's own events must carry what was sent
 		{
-			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
-			const auto* rejected{std::get_if<equili::OrderRejected>(&event)};
+			const auto* accepted{std::get_if<equili::OrderAccepted>(&event.body)};
+			const auto* rejected{std::get_if<equili::OrderRejected>(&event.body)};
 			if (accepted != nullptr && (accepted->marketId != market.id || accepted->expiresAt != order.expiresAt || accepted->orderHash != order.orderHash || accepted->clientOrderId != order.clientOrderId)) throw std::runtime_error{"OrderAccepted must carry the order's market, expiry, hash and client order id"};
 			if (rejected != nullptr && (rejected->marketId != market.id || rejected->orderHash != order.orderHash || rejected->clientOrderId != order.clientOrderId)) throw std::runtime_error{"OrderRejected must carry the order's market, hash and client order id"};
 		}
@@ -534,20 +545,31 @@ namespace
 		engine->Apply(*decoded); // the engine gets the copy that went through bytes, so every scenario tests the codec too
 	}
 
+	std::vector<equili::Event> ScenarioRunner::Drain() // the only place events leave the engine, so history gets every one
+	{
+		std::vector<equili::Event> events{engine->TakeEvents()};
+		for (const equili::Event& event : events)
+		{
+			if (event.seq != lastSeq) throw std::runtime_error{"an event carries seq " + std::to_string(event.seq) + ", not its command's seq " + std::to_string(lastSeq) + " (spec 7)"};
+		}
+		history.insert(history.end(), events.begin(), events.end());
+		return events;
+	}
+
 	void ScenarioRunner::TakeEvents(const std::string& label)
 	{
-		pending = engine->TakeEvents();
+		pending = Drain();
 		next = 0;
 		int phase{}; // spec 12.2: the command's own events first, then LevelChanged, then BalanceChanged
 		std::optional<std::tuple<equili::MarketId, int, equili::Price>> lastLevel{};
 		std::optional<std::pair<equili::Address, equili::AssetId>> lastBalance{};
 		for (const equili::Event& event : pending)
 		{
-			const int eventPhase{std::holds_alternative<equili::LevelChanged>(event) ? 1 : std::holds_alternative<equili::BalanceChanged>(event) ? 2 : 0};
+			const int eventPhase{std::holds_alternative<equili::LevelChanged>(event.body) ? 1 : std::holds_alternative<equili::BalanceChanged>(event.body) ? 2 : 0};
 			if (eventPhase < phase) throw std::runtime_error{"the command's own events come first, then LevelChanged, then BalanceChanged"};
 			phase = eventPhase;
 
-			if (const auto* level{std::get_if<equili::LevelChanged>(&event)})
+			if (const auto* level{std::get_if<equili::LevelChanged>(&event.body)})
 			{
 				const bool bid{level->side == equili::Side::Buy};
 				const std::tuple<equili::MarketId, int, equili::Price> order{level->marketId, bid ? 0 : 1, bid ? -level->price : level->price}; // best price first
@@ -559,7 +581,7 @@ namespace
 				if (now.first == 0 && now.second == 0) levels.erase(key); // a removed level reports 0 and 0
 				else levels[key] = now;
 			}
-			else if (const auto* balance{std::get_if<equili::BalanceChanged>(&event)})
+			else if (const auto* balance{std::get_if<equili::BalanceChanged>(&event.body)})
 			{
 				const std::pair<equili::Address, equili::AssetId> key{balance->account, balance->asset};
 				if (lastBalance.has_value() && key <= *lastBalance) throw std::runtime_error{"BalanceChanged must be sorted by account, then asset"};
@@ -568,7 +590,7 @@ namespace
 				if (balances[key] == now) throw std::runtime_error{"a BalanceChanged must report a real change"};
 				balances[key] = now;
 			}
-			else if (const auto* accepted{std::get_if<equili::OrderAccepted>(&event)})
+			else if (const auto* accepted{std::get_if<equili::OrderAccepted>(&event.body)})
 			{
 				if (accepted->orderId != ++lastOrderId) throw std::runtime_error{"order ids must go 1, 2, 3 and so on, without gaps"};
 				orderMarkets[accepted->orderId] = accepted->marketId;
@@ -579,21 +601,21 @@ namespace
 					orderLabels[accepted->orderId] = label;
 				}
 			}
-			else if (const auto* trade{std::get_if<equili::Trade>(&event)})
+			else if (const auto* trade{std::get_if<equili::Trade>(&event.body)})
 			{
 				if (trade->id != ++lastTradeId) throw std::runtime_error{"trade ids must go 1, 2, 3 and so on, without gaps"};
 				if (trade->marketId != MarketOfOrder(trade->makerOrderId).id || trade->marketId != MarketOfOrder(trade->takerOrderId).id) throw std::runtime_error{"a trade must be in the market of both its orders"};
 				if (trade->makerOrderHash != orderHashes.at(trade->makerOrderId) || trade->takerOrderHash != orderHashes.at(trade->takerOrderId)) throw std::runtime_error{"a trade must carry the hashes of both its orders"};
 			}
-			else if (const auto* done{std::get_if<equili::OrderDone>(&event)})
+			else if (const auto* done{std::get_if<equili::OrderDone>(&event.body)})
 			{
 				if (done->marketId != MarketOfOrder(done->orderId).id) throw std::runtime_error{"OrderDone must name the market of its order"};
 			}
-			else if (const auto* fees{std::get_if<equili::MarketFeesChanged>(&event)})
+			else if (const auto* fees{std::get_if<equili::MarketFeesChanged>(&event.body)})
 			{
 				takerFees[fees->marketId] = fees->takerFeeBps;
 			}
-			else if (const auto* approved{std::get_if<equili::WithdrawalApproved>(&event)})
+			else if (const auto* approved{std::get_if<equili::WithdrawalApproved>(&event.body)})
 			{
 				if (approved->withdrawalId != ++lastWithdrawalId) throw std::runtime_error{"withdrawal ids must go 1, 2, 3 and so on, without gaps"};
 				withdrawn[approved->asset] += approved->amount;
@@ -612,23 +634,23 @@ namespace
 
 		if (kind == "deposit")
 		{
-			const auto* deposit{std::get_if<equili::DepositCredited>(&event)};
+			const auto* deposit{std::get_if<equili::DepositCredited>(&event.body)};
 			const AssetInfo& asset{Asset(Word(words, 3))};
 			matches = deposit != nullptr && deposit->account == Account(Word(words, 2)) && deposit->asset == asset.id && deposit->amount == ToAtoms(Word(words, 4), asset.decimals);
 		}
 		else if (kind == "accepted")
 		{
-			const auto* accepted{std::get_if<equili::OrderAccepted>(&event)};
+			const auto* accepted{std::get_if<equili::OrderAccepted>(&event.body)};
 			matches = accepted != nullptr && accepted->orderId == OrderIdOf(Word(words, 2));
 		}
 		else if (kind == "rejected")
 		{
-			const auto* rejected{std::get_if<equili::OrderRejected>(&event)};
+			const auto* rejected{std::get_if<equili::OrderRejected>(&event.body)};
 			matches = rejected != nullptr && equili::Name(rejected->reason) == Word(words, 3);
 		}
 		else if (kind == "trade")
 		{
-			const auto* trade{std::get_if<equili::Trade>(&event)};
+			const auto* trade{std::get_if<equili::Trade>(&event.body)};
 			const std::map<std::string, std::string> options{Options(words, 4)};
 			if (trade != nullptr)
 			{
@@ -648,7 +670,7 @@ namespace
 		}
 		else if (kind == "rested")
 		{
-			const auto* rested{std::get_if<equili::OrderRested>(&event)};
+			const auto* rested{std::get_if<equili::OrderRested>(&event.body)};
 			if (rested != nullptr)
 			{
 				const equili::MarketConfig& market{MarketOfOrder(rested->orderId)};
@@ -657,19 +679,19 @@ namespace
 		}
 		else if (kind == "done")
 		{
-			const auto* done{std::get_if<equili::OrderDone>(&event)};
+			const auto* done{std::get_if<equili::OrderDone>(&event.body)};
 			const std::map<std::string, std::string> options{Options(words, 4)};
 			matches = done != nullptr && done->orderId == OrderIdOf(Word(words, 2)) && equili::Name(done->reason) == Word(words, 3);
 			if (matches && options.contains("filled")) matches = done->filled == ToLots(options.at("filled"), MarketById(done->marketId));
 		}
 		else if (kind == "cancel-rejected")
 		{
-			const auto* rejected{std::get_if<equili::CancelRejected>(&event)};
+			const auto* rejected{std::get_if<equili::CancelRejected>(&event.body)};
 			matches = rejected != nullptr && rejected->orderId == OrderIdOf(Word(words, 2));
 		}
 		else if (kind == "level")
 		{
-			const auto* changed{std::get_if<equili::LevelChanged>(&event)};
+			const auto* changed{std::get_if<equili::LevelChanged>(&event.body)};
 			const equili::MarketConfig& market{Market(Word(words, 2))};
 			const std::map<std::string, std::string> options{Options(words, 5)};
 			const equili::Side side{Word(words, 3) == "bid" ? equili::Side::Buy : equili::Side::Sell};
@@ -679,7 +701,7 @@ namespace
 		}
 		else if (kind == "balance")
 		{
-			const auto* changed{std::get_if<equili::BalanceChanged>(&event)};
+			const auto* changed{std::get_if<equili::BalanceChanged>(&event.body)};
 			const AssetInfo& asset{Asset(Word(words, 3))};
 			const std::map<std::string, std::string> options{Options(words, 4)};
 			matches = changed != nullptr && changed->account == Account(Word(words, 2)) && changed->asset == asset.id;
@@ -688,7 +710,7 @@ namespace
 		}
 		else if (kind == "market-fees")
 		{
-			const auto* changed{std::get_if<equili::MarketFeesChanged>(&event)};
+			const auto* changed{std::get_if<equili::MarketFeesChanged>(&event.body)};
 			const std::map<std::string, std::string> options{Options(words, 3)};
 			matches = changed != nullptr && changed->marketId == Market(Word(words, 2)).id;
 			if (matches && options.contains("taker")) matches = changed->takerFeeBps == std::stoi(options.at("taker"));
@@ -696,30 +718,30 @@ namespace
 		}
 		else if (kind == "market-status")
 		{
-			const auto* changed{std::get_if<equili::MarketStatusChanged>(&event)};
+			const auto* changed{std::get_if<equili::MarketStatusChanged>(&event.body)};
 			matches = changed != nullptr && changed->marketId == Market(Word(words, 2)).id && equili::Name(changed->status) == Word(words, 3);
 		}
 		else if (kind == "chain-cancel")
 		{
-			const auto* applied{std::get_if<equili::ChainCancelApplied>(&event)};
+			const auto* applied{std::get_if<equili::ChainCancelApplied>(&event.body)};
 			const std::string& order{Word(words, 3)};
 			matches = applied != nullptr && applied->account == Account(Word(words, 2)) && applied->cancelledOrderId == (order == "none" ? 0 : OrderIdOf(order));
 		}
 		else if (kind == "cancel-all-done")
 		{
-			const auto* done{std::get_if<equili::CancelAllDone>(&event)};
+			const auto* done{std::get_if<equili::CancelAllDone>(&event.body)};
 			matches = done != nullptr && done->account == Account(Word(words, 2)) && done->cancelledCount == std::stoul(Word(words, 3));
 		}
 		else if (kind == "withdrawal")
 		{
-			const auto* approved{std::get_if<equili::WithdrawalApproved>(&event)};
+			const auto* approved{std::get_if<equili::WithdrawalApproved>(&event.body)};
 			const AssetInfo& asset{Asset(Word(words, 3))};
 			const bool forced{words.size() > 5 && words[5] == "forced"};
 			matches = approved != nullptr && approved->account == Account(Word(words, 2)) && approved->asset == asset.id && approved->amount == ToAtoms(Word(words, 4), asset.decimals) && approved->forced == forced;
 		}
 		else if (kind == "withdrawal-rejected")
 		{
-			const auto* rejected{std::get_if<equili::WithdrawalRejected>(&event)};
+			const auto* rejected{std::get_if<equili::WithdrawalRejected>(&event.body)};
 			matches = rejected != nullptr && rejected->account == Account(Word(words, 2)) && equili::Name(rejected->reason) == Word(words, 3);
 		}
 		else
@@ -767,8 +789,8 @@ namespace
 
 	bool ScenarioRunner::Checked(const equili::Event& event) const
 	{
-		if (std::holds_alternative<equili::LevelChanged>(event)) return checkLevels;
-		if (std::holds_alternative<equili::BalanceChanged>(event)) return checkBalances;
+		if (std::holds_alternative<equili::LevelChanged>(event.body)) return checkLevels;
+		if (std::holds_alternative<equili::BalanceChanged>(event.body)) return checkBalances;
 		return true;
 	}
 
@@ -780,6 +802,56 @@ namespace
 		if (read.status != equili::JournalStatus::Complete) throw std::runtime_error{"the journal reads back with a problem, " + read.problem};
 		if (read.validBytes != std::filesystem::file_size(journalPath)) throw std::runtime_error{"the journal's whole records end at byte " + std::to_string(read.validBytes) + ", before the end of the file"};
 		if (read.commands != sent) throw std::runtime_error{"the journal gives back " + std::to_string(read.commands.size()) + " commands that aren't the " + std::to_string(sent.size()) + " that were sent"};
+	}
+
+	void ScenarioRunner::CheckReplay() // a restart: a new Sequencer replays the journal and must end up exactly where the engine is
+	{
+		if (!journal.has_value()) return;
+		journal.reset(); // closes the file, as a crash or a shutdown would
+		equili::Sequencer restarted{journalPath};
+		if (restarted.LastSeq() != lastSeq) throw std::runtime_error{"the restarted sequencer is at seq " + std::to_string(restarted.LastSeq()) + ", not " + std::to_string(lastSeq)};
+		const std::vector<equili::Event> replayed{restarted.TakeReplayed()};
+		const auto [ours, theirs]{std::ranges::mismatch(history, replayed)};
+		if (ours != history.end() || theirs != replayed.end())
+		{
+			const auto at{static_cast<std::size_t>(ours - history.begin())};
+			const std::string expected{ours != history.end() ? "seq " + std::to_string(ours->seq) + " " + Describe(*ours) : "nothing more"};
+			const std::string actual{theirs != replayed.end() ? "seq " + std::to_string(theirs->seq) + " " + Describe(*theirs) : "nothing more"};
+			throw std::runtime_error{"the replay differs at event " + std::to_string(at + 1) + ": the engine reported " + expected + ", the replay " + actual};
+		}
+		CheckSameState(restarted.Engine());
+
+		const equili::Time later{now + 31LL * 24 * 60 * 60 * 1'000}; // past every order's expiry, so whatever still rests expires
+		engine->Apply(equili::Command{.seq = lastSeq + 1, .timestamp = later, .body = equili::TimeAdvance{}});
+		if (restarted.Submit(equili::TimeAdvance{}, later) != engine->TakeEvents()) throw std::runtime_error{"after the restart, the next command gives different events"};
+		CheckSameState(restarted.Engine());
+	}
+
+	void ScenarioRunner::CheckSameState(const equili::MatchingEngine& other) const // everything a query can see must be the same
+	{
+		for (const auto& [symbol, market] : marketTable)
+		{
+			for (const equili::Side side : {equili::Side::Buy, equili::Side::Sell})
+			{
+				std::vector<equili::Order> mine{};
+				std::vector<equili::Order> theirs{};
+				engine->Book(market.id)->ForEachOrder(side, [&](const equili::Order& order) { mine.push_back(order); return true; });
+				other.Book(market.id)->ForEachOrder(side, [&](const equili::Order& order) { theirs.push_back(order); return true; });
+				if (mine != theirs) throw std::runtime_error{"after the replay, the " + symbol + " book isn't the same"};
+			}
+		}
+		for (const auto& [address, label] : accountLabels)
+		{
+			for (const auto& [symbol, asset] : assetTable)
+			{
+				if (engine->Balances().Get(address, asset.id) != other.Balances().Get(address, asset.id)) throw std::runtime_error{"after the replay, the " + symbol + " balance of " + label + " isn't the same"};
+			}
+			if (engine->OpenOrders(address) != other.OpenOrders(address)) throw std::runtime_error{"after the replay, the open-order count of " + label + " isn't the same"};
+		}
+		for (const auto& [symbol, asset] : assetTable)
+		{
+			if (engine->Balances().Total(asset.id) != other.Balances().Total(asset.id)) throw std::runtime_error{"after the replay, the total " + symbol + " isn't the same"};
+		}
 	}
 
 	void ScenarioRunner::CheckAllExpected()
@@ -869,27 +941,27 @@ namespace
 	{
 		const auto account{[&](const equili::Address& address) { return accountLabels.contains(address) ? accountLabels.at(address) : "?"; }};
 		const auto order{[&](const equili::OrderId id) { return orderLabels.contains(id) ? orderLabels.at(id) : "order" + std::to_string(id); }};
-		if (const auto* e{std::get_if<equili::DepositCredited>(&event)}) return "deposit " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset));
-		if (const auto* e{std::get_if<equili::OrderAccepted>(&event)}) return "accepted " + order(e->orderId);
-		if (const auto* e{std::get_if<equili::OrderRejected>(&event)}) return std::string{"rejected "} + equili::Name(e->reason);
-		if (const auto* e{std::get_if<equili::Trade>(&event)})
+		if (const auto* e{std::get_if<equili::DepositCredited>(&event.body)}) return "deposit " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset));
+		if (const auto* e{std::get_if<equili::OrderAccepted>(&event.body)}) return "accepted " + order(e->orderId);
+		if (const auto* e{std::get_if<equili::OrderRejected>(&event.body)}) return std::string{"rejected "} + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::Trade>(&event.body)})
 		{
 			const equili::MarketConfig& market{MarketById(e->marketId)};
 			const int feeDecimals{Decimals(market.quoteAsset)};
 			return "trade " + PriceText(e->price, market) + " " + QuantityText(e->quantity, market) + " maker=" + order(e->makerOrderId) + " taker=" + order(e->takerOrderId) + " maker-fee=" + FromAtoms(e->makerFee, feeDecimals) + " taker-fee=" + FromAtoms(e->takerFee, feeDecimals);
 		}
-		if (const auto* e{std::get_if<equili::OrderRested>(&event)}) return "rested " + order(e->orderId) + " " + PriceText(e->price, MarketOfOrder(e->orderId)) + " " + QuantityText(e->remaining, MarketOfOrder(e->orderId));
-		if (const auto* e{std::get_if<equili::OrderDone>(&event)}) return "done " + order(e->orderId) + " " + equili::Name(e->reason) + " filled=" + QuantityText(e->filled, MarketById(e->marketId));
-		if (const auto* e{std::get_if<equili::CancelRejected>(&event)}) return "cancel-rejected " + order(e->orderId);
-		if (const auto* e{std::get_if<equili::ChainCancelApplied>(&event)}) return "chain-cancel " + account(e->account) + " " + (e->cancelledOrderId == 0 ? "none" : order(e->cancelledOrderId)) + " (hash " + LabelOf(e->orderHash) + ")";
-		if (const auto* e{std::get_if<equili::CancelAllDone>(&event)}) return "cancel-all-done " + account(e->account) + " " + std::to_string(e->cancelledCount);
-		if (const auto* e{std::get_if<equili::WithdrawalApproved>(&event)}) return "withdrawal " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset)) + (e->forced ? " forced" : "");
-		if (const auto* e{std::get_if<equili::WithdrawalRejected>(&event)}) return "withdrawal-rejected " + account(e->account) + " " + equili::Name(e->reason);
-		if (const auto* e{std::get_if<equili::LevelChanged>(&event)}) return "level " + MarketSymbol(e->marketId) + (e->side == equili::Side::Buy ? " bid " : " ask ") + PriceText(e->price, MarketById(e->marketId)) + " qty=" + QuantityText(e->totalQuantity, MarketById(e->marketId)) + " orders=" + std::to_string(e->orderCount);
-		if (const auto* e{std::get_if<equili::BalanceChanged>(&event)}) return "balance " + account(e->account) + " " + AssetSymbol(e->asset) + " available=" + FromAtoms(e->available, Decimals(e->asset)) + " locked=" + FromAtoms(e->locked, Decimals(e->asset));
-		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event)}) return "market-fees " + MarketSymbol(e->marketId) + " taker=" + std::to_string(e->takerFeeBps) + " maker=" + std::to_string(e->makerFeeBps);
-		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event)}) return "market-status " + MarketSymbol(e->marketId) + " " + equili::Name(e->status);
-		if (const auto* e{std::get_if<equili::AdminRejected>(&event)}) return std::string{"admin-rejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::OrderRested>(&event.body)}) return "rested " + order(e->orderId) + " " + PriceText(e->price, MarketOfOrder(e->orderId)) + " " + QuantityText(e->remaining, MarketOfOrder(e->orderId));
+		if (const auto* e{std::get_if<equili::OrderDone>(&event.body)}) return "done " + order(e->orderId) + " " + equili::Name(e->reason) + " filled=" + QuantityText(e->filled, MarketById(e->marketId));
+		if (const auto* e{std::get_if<equili::CancelRejected>(&event.body)}) return "cancel-rejected " + order(e->orderId);
+		if (const auto* e{std::get_if<equili::ChainCancelApplied>(&event.body)}) return "chain-cancel " + account(e->account) + " " + (e->cancelledOrderId == 0 ? "none" : order(e->cancelledOrderId)) + " (hash " + LabelOf(e->orderHash) + ")";
+		if (const auto* e{std::get_if<equili::CancelAllDone>(&event.body)}) return "cancel-all-done " + account(e->account) + " " + std::to_string(e->cancelledCount);
+		if (const auto* e{std::get_if<equili::WithdrawalApproved>(&event.body)}) return "withdrawal " + account(e->account) + " " + AssetSymbol(e->asset) + " " + FromAtoms(e->amount, Decimals(e->asset)) + (e->forced ? " forced" : "");
+		if (const auto* e{std::get_if<equili::WithdrawalRejected>(&event.body)}) return "withdrawal-rejected " + account(e->account) + " " + equili::Name(e->reason);
+		if (const auto* e{std::get_if<equili::LevelChanged>(&event.body)}) return "level " + MarketSymbol(e->marketId) + (e->side == equili::Side::Buy ? " bid " : " ask ") + PriceText(e->price, MarketById(e->marketId)) + " qty=" + QuantityText(e->totalQuantity, MarketById(e->marketId)) + " orders=" + std::to_string(e->orderCount);
+		if (const auto* e{std::get_if<equili::BalanceChanged>(&event.body)}) return "balance " + account(e->account) + " " + AssetSymbol(e->asset) + " available=" + FromAtoms(e->available, Decimals(e->asset)) + " locked=" + FromAtoms(e->locked, Decimals(e->asset));
+		if (const auto* e{std::get_if<equili::MarketFeesChanged>(&event.body)}) return "market-fees " + MarketSymbol(e->marketId) + " taker=" + std::to_string(e->takerFeeBps) + " maker=" + std::to_string(e->makerFeeBps);
+		if (const auto* e{std::get_if<equili::MarketStatusChanged>(&event.body)}) return "market-status " + MarketSymbol(e->marketId) + " " + equili::Name(e->status);
+		if (const auto* e{std::get_if<equili::AdminRejected>(&event.body)}) return std::string{"admin-rejected "} + equili::Name(e->commandType) + " " + equili::Name(e->reason);
 		return "an event of another kind";
 	}
 }

@@ -20,5 +20,7 @@ namespace equili
 		Amount takerFee{};
 		Hash makerOrderHash{};
 		Hash takerOrderHash{};
+
+		bool operator==(const Trade&) const = default;
 	};
 }

@@ -26,6 +26,7 @@ add_library(equili_engine STATIC
 	engine/ledger.cpp
 	engine/matching_engine.cpp
 	engine/order_book.cpp
+	engine/sequencer.cpp
 )
 target_include_directories(equili_engine PUBLIC engine)
 

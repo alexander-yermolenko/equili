@@ -16,5 +16,7 @@ namespace equili
 		Time expiresAt{};
 		Hash orderHash{};
 		std::uint64_t clientOrderId{};
+
+		bool operator==(const Order&) const = default;
 	};
 }
