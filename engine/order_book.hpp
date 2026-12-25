@@ -25,6 +25,12 @@ namespace equili
 	class OrderBook
 	{
 	public:
+		OrderBook() = default;
+		OrderBook(const OrderBook&) = delete;
+		OrderBook& operator=(const OrderBook&) = delete;
+		OrderBook(OrderBook&&) = default;
+		OrderBook& operator=(OrderBook&&) = default;
+
 		bool Add(const Order&);
 		bool Cancel(OrderId);
 		const Order* Find(OrderId) const;

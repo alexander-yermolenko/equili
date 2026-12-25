@@ -969,6 +969,113 @@ namespace
 		std::filesystem::remove(path);
 	}
 
+	static_assert(!std::is_copy_constructible_v<equili::OrderBook>, "a book can't be copied member by member: its index points into its own lists");
+	static_assert(std::is_move_constructible_v<equili::MatchingEngine>, "an engine can move, so the runner can keep a vector of them; a copy goes through State()");
+
+	void TestEngineState()
+	{
+		ExpectFatal([]
+		{
+			const equili::MatchingEngine fresh{};
+			static_cast<void>(fresh.State());
+		}, "a state before Init", "there's no state to save before Init");
+
+		equili::MatchingEngine engine{};
+		std::uint64_t seq{};
+		const auto apply{[&](equili::MatchingEngine& target, const equili::CommandBody& body, const equili::Time at)
+		{
+			target.Apply({.seq = seq, .timestamp = at, .body = body});
+			return target.TakeEvents();
+		}};
+		const auto next{[&](const equili::CommandBody& body, const equili::Time at)
+		{
+			++seq;
+			return apply(engine, body, at);
+		}};
+		const auto order{[](const std::uint8_t account, const equili::Side side, const equili::TimeInForce timeInForce, const equili::Price price, const equili::Quantity quantity, const equili::Time expiresAt, const std::uint8_t hash)
+		{
+			return equili::NewOrder{.account = AddressOf(account), .marketId = 1, .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity, .maxFeeBps = 10, .expiresAt = expiresAt, .orderHash = HashOf(hash)};
+		}};
+		using equili::Side;
+		using equili::TimeInForce;
+		equili::Init init{StandardInit()};
+		init.maxOpenOrders = 2;
+		next(init, 0);
+		next(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18}, 0);
+		next(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}, 0);
+		next(equili::AddMarket{.market = ethUsdc}, 0);
+		next(equili::SetMarketStatus{.marketId = 1, .status = equili::MarketStatus::Open}, 0);
+		next(equili::Deposit{.chainEventId = 1, .account = AddressOf(1), .asset = 2, .amount = equili::Pow10(10)}, 0); // A: 10,000 USDC
+		next(equili::Deposit{.chainEventId = 2, .account = AddressOf(2), .asset = 2, .amount = equili::Pow10(10)}, 0); // B: 10,000 USDC
+		next(equili::Deposit{.chainEventId = 3, .account = AddressOf(3), .asset = 1, .amount = 5 * equili::Pow10(18)}, 0); // C: 5 ETH
+		next(order(1, Side::Buy, TimeInForce::Gtc, 300'000, 10'000, 3'600'000, 1), 1'000); // A buys 1 ETH at 3000.00: order 1
+		next(order(2, Side::Buy, TimeInForce::Gtc, 300'000, 10'000, 7'200'000, 2), 2'000); // B at the same price, behind A: order 2
+		next(order(1, Side::Buy, TimeInForce::Gtc, 299'000, 5'000, 3'600'000, 3), 3'000); // A's second resting order, A's limit: order 3
+		next(order(3, Side::Sell, TimeInForce::Ioc, 300'000, 2'000, 3'600'000, 4), 4'000); // C sells 0.2 into order 1; its hash stays seen though nothing rests
+		const equili::EngineState state{engine.State()};
+
+		const std::vector<equili::Order>& saved{state.markets.at(1).orders};
+		const bool queue{saved.size() == 3 && saved[0].id == 1 && saved[0].remaining == 8'000 && saved[1].id == 2 && saved[2].id == 3};
+		Check(queue, "the state lists the resting orders bids first, best price first, oldest first at each price, with what's left of each");
+		const bool counters{state.lastSeq == 12 && state.now == 4'000 && state.nextOrderId == 5 && state.nextTradeId == 2 && state.nextWithdrawalId == 1 && state.lastChainEventId == 3};
+		Check(counters && state.seenHashes.size() == 4, "the state has the last seq, T, every counter and every seen hash, even of an order that no longer rests");
+
+		equili::MatchingEngine restored{state};
+		Check(restored.State() == state, "an engine restored from a state saves exactly that state again");
+		const auto both{[&](const equili::CommandBody& body, const equili::Time at, const std::string& what)
+		{
+			++seq;
+			const std::vector<equili::Event> expected{apply(engine, body, at)};
+			const std::vector<equili::Event> actual{apply(restored, body, at)};
+			Check(actual == expected, "the restored engine does exactly what the original does: " + what);
+			return actual;
+		}};
+		const auto outcome{[](const std::vector<equili::Event>& events) // the reject reason, or "accepted"
+		{
+			if (const auto* rejected{std::get_if<equili::OrderRejected>(&events.front().body)}) return std::string{equili::Name(rejected->reason)};
+			return std::string{"accepted"};
+		}};
+
+		Check(outcome(both(order(1, Side::Buy, TimeInForce::Gtc, 298'000, 1'000, 3'600'000, 5), 5'000, "A's third order")) == "TooManyOpenOrders", "the open-order counts come back: A's third resting order is refused");
+		Check(outcome(both(order(3, Side::Sell, TimeInForce::Ioc, 300'000, 1'000, 3'600'000, 4), 5'000, "C reusing a hash")) == "DuplicateOrder", "the seen hashes come back: the hash of an order that no longer rests is still refused");
+		std::vector<equili::OrderId> makers{};
+		std::vector<equili::TradeId> trades{};
+		for (const equili::Event& event : both(order(3, Side::Sell, TimeInForce::Ioc, 300'000, 10'000, 3'600'000, 6), 6'000, "C selling 1 ETH into the 3000.00 level"))
+		{
+			if (const auto* trade{std::get_if<equili::Trade>(&event.body)})
+			{
+				makers.push_back(trade->makerOrderId);
+				trades.push_back(trade->id);
+			}
+		}
+		Check(makers == std::vector<equili::OrderId>{1, 2} && trades == std::vector<equili::TradeId>{2, 3}, "FIFO comes back: A's older order fills before B's, and the trade ids carry on from 2");
+		std::vector<equili::OrderId> expired{};
+		for (const equili::Event& event : both(equili::TimeAdvance{}, 7'200'000, "time passing every expiry"))
+		{
+			if (const auto* done{std::get_if<equili::OrderDone>(&event.body)}; done != nullptr && done->reason == equili::DoneReason::Expired) expired.push_back(done->orderId);
+		}
+		Check(expired == std::vector<equili::OrderId>{3, 2}, "the expiry queue comes back: both resting orders expire, the earliest expiry first");
+		const std::vector<equili::Event> withdrawal{both(equili::WithdrawRequest{.account = AddressOf(1), .asset = 2, .amount = 1'000, .requestId = 7}, 7'300'000, "a withdrawal")};
+		const auto* approved{std::get_if<equili::WithdrawalApproved>(&withdrawal.front().body)};
+		Check(approved != nullptr && approved->withdrawalId == 1, "and so does the next withdrawal id");
+		const std::vector<equili::Event> deposit{both(equili::Deposit{.chainEventId = 4, .account = AddressOf(4), .asset = 1, .amount = 1}, 7'400'000, "the next chain event")};
+		Check(std::holds_alternative<equili::DepositCredited>(deposit.front().body), "and the last chainEventId: deposit 4 is the next one");
+		Check(restored.State() == engine.State(), "after all that, the two engines are in the same state");
+
+		equili::EngineState otherVersion{state};
+		otherVersion.config.engineVersion = equili::EngineVersion + 1;
+		ExpectFatal([otherVersion]
+		{
+			const equili::MatchingEngine copy{otherVersion};
+		}, "a state from another engine version", "the state is from another engine version");
+		equili::EngineState twice{state};
+		twice.markets.at(1).orders.push_back(twice.markets.at(1).orders.front());
+		ExpectFatal([twice]
+		{
+			const equili::MatchingEngine copy{twice};
+		}, "a state with the same order twice", "the state has an order the book can't take");
+	}
+
 	void TestFatal()
 	{
 		ExpectFatal([]
@@ -1074,6 +1181,7 @@ int main()
 	TestJournal();
 	TestEventSeq();
 	TestSequencer();
+	TestEngineState();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

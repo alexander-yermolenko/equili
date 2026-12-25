@@ -91,6 +91,8 @@ namespace equili
 		AssetId id{};
 		std::string symbol{};
 		std::uint8_t decimals{};
+
+		bool operator==(const Asset&) const = default;
 	};
 
 	struct MarketConfig

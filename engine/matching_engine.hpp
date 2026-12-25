@@ -1,6 +1,7 @@
 #pragma once
 
 #include "commands.hpp"
+#include "engine_state.hpp"
 #include "events.hpp"
 #include "ledger.hpp"
 #include "order_book.hpp"
@@ -18,11 +19,15 @@ namespace equili
 	class MatchingEngine
 	{
 	public:
+		MatchingEngine() = default;
+		explicit MatchingEngine(const EngineState&);
+
 		void Apply(const Command&);
 		const OrderBook* Book(MarketId) const;
 		const Ledger& Balances() const;
 		std::uint32_t OpenOrders(const Address&) const;
 		std::vector<Event> TakeEvents();
+		EngineState State() const;
 
 	private:
 		struct Market

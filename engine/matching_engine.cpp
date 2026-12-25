@@ -77,6 +77,24 @@ namespace equili
 		}
 	}
 
+	MatchingEngine::MatchingEngine(const EngineState& state) : config{state.config}, initialized{true}, lastSeq{state.lastSeq}, now{state.now}, assets{state.assets}, seenHashes{state.seenHashes}, ledger{state.accounts}, nextOrderId{state.nextOrderId}, nextTradeId{state.nextTradeId}, nextWithdrawalId{state.nextWithdrawalId}, lastChainEventId{state.lastChainEventId}
+	{
+		if (config.engineVersion != EngineVersion) Fatal("the state is from another engine version");
+		for (const auto& [hash, expiresAt] : seenHashes) seenByExpiry.emplace(expiresAt, hash);
+		for (const auto& [id, saved] : state.markets)
+		{
+			Market& market{markets[id]};
+			market.config = saved.config;
+			market.status = saved.status;
+			for (const Order& order : saved.orders)
+			{
+				if (!market.book.Add(order)) Fatal("the state has an order the book can't take");
+				Track(id, order);
+			}
+			market.book.TakeChanges();
+		}
+	}
+
 	void MatchingEngine::Apply(const Command& command)
 	{
 		if (command.seq != lastSeq + 1) Fatal("commands must arrive in seq order, without gaps");
@@ -499,6 +517,27 @@ namespace equili
 	std::vector<Event> MatchingEngine::TakeEvents()
 	{
 		return std::exchange(events, {});
+	}
+
+	EngineState MatchingEngine::State() const
+	{
+		if (!initialized) Fatal("there's no state to save before Init");
+		EngineState state{.config = config, .lastSeq = lastSeq, .now = now, .nextOrderId = nextOrderId, .nextTradeId = nextTradeId, .nextWithdrawalId = nextWithdrawalId, .lastChainEventId = lastChainEventId, .assets = assets, .accounts = ledger.Accounts(), .seenHashes = seenHashes};
+		for (const auto& [id, market] : markets)
+		{
+			MarketState& saved{state.markets[id]};
+			saved.config = market.config;
+			saved.status = market.status;
+			for (const Side side : {Side::Buy, Side::Sell})
+			{
+				market.book.ForEachOrder(side, [&](const Order& order)
+				{
+					saved.orders.push_back(order);
+					return true;
+				});
+			}
+		}
+		return state;
 	}
 
 	void MatchingEngine::Reject(const NewOrder& request, const RejectReason reason)

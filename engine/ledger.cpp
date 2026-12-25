@@ -1,8 +1,14 @@
 #include "ledger.hpp"
 #include "fatal.hpp"
 
+#include <utility>
+
 namespace equili
 {
+	Ledger::Ledger(AccountBalances balances) : accounts{std::move(balances)}
+	{
+	}
+
 	void Ledger::Open(const Address& account)
 	{
 		accounts.try_emplace(account);
@@ -56,6 +62,11 @@ namespace equili
 		const auto balance{found->second.find(asset)};
 		if (balance == found->second.end()) return {};
 		return balance->second;
+	}
+
+	const AccountBalances& Ledger::Accounts() const
+	{
+		return accounts;
 	}
 
 	std::vector<BalanceChange> Ledger::TakeChanges()

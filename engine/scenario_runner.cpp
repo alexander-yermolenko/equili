@@ -251,7 +251,8 @@ namespace
 		void CheckInvariants();
 		void CheckJournal();
 		void CheckReplay();
-		void CheckSameState(const equili::MatchingEngine&) const;
+		void CheckCopies();
+		void CheckSameState(const equili::MatchingEngine&, const std::string&) const;
 		bool Checked(const equili::Event&) const;
 		equili::Address Account(const std::string&);
 		equili::OrderId OrderIdOf(const std::string&) const;
@@ -263,6 +264,8 @@ namespace
 		std::filesystem::path journalPath{};
 		std::vector<equili::Command> sent{}; // what the journal must give back
 		std::vector<equili::Event> history{}; // every event the engine produced, which a replay must produce again
+		std::vector<equili::Event> latest{}; // the events of the last command, until Drain hands them out
+		std::vector<equili::MatchingEngine> copies{}; // copies[i] was restored from the state after command i + 1, and gets every command since
 		std::map<std::string, equili::Address> accounts{}; // label -> address, in order of first use
 		std::map<equili::Address, std::string> accountLabels{}; // address -> label, for messages
 		std::map<std::string, equili::OrderId> orders{}; // as=label -> orderId
@@ -320,6 +323,7 @@ namespace
 		{
 			CheckAllExpected(); // the end of the file closes the last command's expectations
 			CheckJournal();
+			CheckCopies();
 			CheckReplay();
 		}
 		catch (const std::exception& error)
@@ -350,6 +354,8 @@ namespace
 			journal.emplace(journalPath, equili::JournalContents{}); // a new engine gets a new journal
 			sent.clear();
 			history.clear();
+			latest.clear();
+			copies.clear();
 			engine.emplace();
 			const auto setUp{[this](const equili::CommandBody& body)
 			{
@@ -543,11 +549,21 @@ namespace
 		journal->Append(*decoded); // journal first, then apply; a sequencer would also Sync here, the runner only needs the bytes and syncs at the end
 		sent.push_back(*decoded);
 		engine->Apply(*decoded); // the engine gets the copy that went through bytes, so every scenario tests the codec too
+		const std::vector<equili::Event> events{engine->TakeEvents()};
+		latest.insert(latest.end(), events.begin(), events.end());
+		for (std::size_t i{}; i < copies.size(); ++i) // a copy restored from any earlier state must do exactly what the engine does
+		{
+			copies[i].Apply(*decoded);
+			if (copies[i].TakeEvents() != events) throw std::runtime_error{"an engine restored from the state after command " + std::to_string(i + 1) + " gives different events for command " + std::to_string(command.seq)};
+		}
+		const equili::EngineState state{engine->State()};
+		copies.emplace_back(state);
+		if (copies.back().State() != state) throw std::runtime_error{"restoring the state after command " + std::to_string(command.seq) + " and saving it again doesn't give the same state"};
 	}
 
 	std::vector<equili::Event> ScenarioRunner::Drain() // the only place events leave the engine, so history gets every one
 	{
-		std::vector<equili::Event> events{engine->TakeEvents()};
+		std::vector<equili::Event> events{std::exchange(latest, {})};
 		for (const equili::Event& event : events)
 		{
 			if (event.seq != lastSeq) throw std::runtime_error{"an event carries seq " + std::to_string(event.seq) + ", not its command's seq " + std::to_string(lastSeq) + " (spec 7)"};
@@ -819,15 +835,25 @@ namespace
 			const std::string actual{theirs != replayed.end() ? "seq " + std::to_string(theirs->seq) + " " + Describe(*theirs) : "nothing more"};
 			throw std::runtime_error{"the replay differs at event " + std::to_string(at + 1) + ": the engine reported " + expected + ", the replay " + actual};
 		}
-		CheckSameState(restarted.Engine());
+		CheckSameState(restarted.Engine(), "the replay");
 
 		const equili::Time later{now + 31LL * 24 * 60 * 60 * 1'000}; // past every order's expiry, so whatever still rests expires
 		engine->Apply(equili::Command{.seq = lastSeq + 1, .timestamp = later, .body = equili::TimeAdvance{}});
 		if (restarted.Submit(equili::TimeAdvance{}, later) != engine->TakeEvents()) throw std::runtime_error{"after the restart, the next command gives different events"};
-		CheckSameState(restarted.Engine());
+		CheckSameState(restarted.Engine(), "the replay");
 	}
 
-	void ScenarioRunner::CheckSameState(const equili::MatchingEngine& other) const // everything a query can see must be the same
+	void ScenarioRunner::CheckCopies() // every copy has had every command since its state was saved, so each must now be the engine's equal
+	{
+		const equili::EngineState state{engine->State()};
+		for (std::size_t i{}; i < copies.size(); ++i)
+		{
+			if (copies[i].State() != state) throw std::runtime_error{"the engine restored from the state after command " + std::to_string(i + 1) + " ends in a different state"};
+			CheckSameState(copies[i], "the engine restored after command " + std::to_string(i + 1));
+		}
+	}
+
+	void ScenarioRunner::CheckSameState(const equili::MatchingEngine& other, const std::string& who) const // everything a query can see must be the same
 	{
 		for (const auto& [symbol, market] : marketTable)
 		{
@@ -837,20 +863,20 @@ namespace
 				std::vector<equili::Order> theirs{};
 				engine->Book(market.id)->ForEachOrder(side, [&](const equili::Order& order) { mine.push_back(order); return true; });
 				other.Book(market.id)->ForEachOrder(side, [&](const equili::Order& order) { theirs.push_back(order); return true; });
-				if (mine != theirs) throw std::runtime_error{"after the replay, the " + symbol + " book isn't the same"};
+				if (mine != theirs) throw std::runtime_error{who + "'s " + symbol + " book isn't the engine's"};
 			}
 		}
 		for (const auto& [address, label] : accountLabels)
 		{
 			for (const auto& [symbol, asset] : assetTable)
 			{
-				if (engine->Balances().Get(address, asset.id) != other.Balances().Get(address, asset.id)) throw std::runtime_error{"after the replay, the " + symbol + " balance of " + label + " isn't the same"};
+				if (engine->Balances().Get(address, asset.id) != other.Balances().Get(address, asset.id)) throw std::runtime_error{who + "'s " + symbol + " balance of " + label + " isn't the engine's"};
 			}
-			if (engine->OpenOrders(address) != other.OpenOrders(address)) throw std::runtime_error{"after the replay, the open-order count of " + label + " isn't the same"};
+			if (engine->OpenOrders(address) != other.OpenOrders(address)) throw std::runtime_error{who + "'s open-order count of " + label + " isn't the engine's"};
 		}
 		for (const auto& [symbol, asset] : assetTable)
 		{
-			if (engine->Balances().Total(asset.id) != other.Balances().Total(asset.id)) throw std::runtime_error{"after the replay, the total " + symbol + " isn't the same"};
+			if (engine->Balances().Total(asset.id) != other.Balances().Total(asset.id)) throw std::runtime_error{who + "'s total " + symbol + " isn't the engine's"};
 		}
 	}
 
