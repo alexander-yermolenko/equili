@@ -1,4 +1,5 @@
 #include "codec.hpp"
+#include "files.hpp"
 #include "journal.hpp"
 #include "matching_engine.hpp"
 #include "sequencer.hpp"
@@ -891,8 +892,9 @@ namespace
 
 	void TestSequencer()
 	{
-		const std::filesystem::path path{std::filesystem::temp_directory_path() / ("equili_sequencer_" + std::to_string(getpid()) + ".eqj")};
-		std::filesystem::remove(path);
+		const std::filesystem::path folder{std::filesystem::temp_directory_path() / ("equili_sequencer_" + std::to_string(getpid()))};
+		const std::filesystem::path path{equili::JournalFile(folder, 0)}; // the folder's first journal
+		std::filesystem::remove_all(folder);
 		std::vector<equili::Event> everything{};
 		const auto keep{[&](const std::vector<equili::Event>& events)
 		{
@@ -901,7 +903,7 @@ namespace
 		}};
 		const equili::NewOrder bid{.account = AddressOf(1), .marketId = 1, .side = equili::Side::Buy, .timeInForce = equili::TimeInForce::Gtc, .price = 300'000, .quantity = 10'000, .maxFeeBps = 10, .expiresAt = 86'400'000, .orderHash = HashOf(1)};
 		{
-			equili::Sequencer sequencer{path};
+			equili::Sequencer sequencer{folder};
 			Check(sequencer.LastSeq() == 0 && sequencer.TakeReplayed().empty(), "a sequencer on a new journal has nothing to replay");
 			const std::vector<equili::Event> init{keep(sequencer.Submit(StandardInit(), 1'000))};
 			Check(init.size() == 1 && init[0].seq == 1 && std::holds_alternative<equili::Initialized>(init[0].body), "Submit gives a command the next seq and returns its events");
@@ -917,7 +919,7 @@ namespace
 		const bool allThere{journal.status == equili::JournalStatus::Complete && journal.commands.size() == 7 && journal.commands.back().seq == 7};
 		Check(allThere && journal.commands.back().timestamp == 6'000, "every command is in the journal, and the one whose clock stepped back kept the time of the one before");
 		{
-			equili::Sequencer restarted{path};
+			equili::Sequencer restarted{folder};
 			Check(restarted.LastSeq() == 7, "a restarted sequencer carries on from the journal's last seq");
 			Check(restarted.TakeReplayed() == everything, "the replay gives back every event, seq and all, exactly as they first came");
 			Check(restarted.TakeReplayed().empty(), "and hands them over only once");
@@ -930,7 +932,7 @@ namespace
 
 		std::filesystem::resize_file(path, std::filesystem::file_size(path) - 3); // a crash while the CancelAll was being written
 		{
-			equili::Sequencer recovered{path};
+			equili::Sequencer recovered{folder};
 			Check(recovered.LastSeq() == 7 && recovered.Engine().OpenOrders(AddressOf(1)) == 1, "after a crash mid-record, the torn command never happened: the order still rests");
 			const std::vector<equili::Event> again{recovered.Submit(equili::CancelAll{.account = AddressOf(1), .marketId = 1}, 7'000)};
 			Check(!again.empty() && again.front().seq == 8, "the client sends it again, and it gets the seq the torn one had");
@@ -948,10 +950,10 @@ namespace
 		equili::Bytes damaged{FileBytes(path)};
 		damaged[equili::JournalHeader.size() + equili::RecordHeaderSize + 5] ^= 0x01; // inside the first record, with two records after it
 		WriteFile(path, damaged);
-		ExpectFatal([path]
+		ExpectFatal([folder]
 		{
-			const equili::Sequencer sequencer{path};
-		}, "a sequencer on a damaged journal", "the journal is damaged, byte 8: a record fails its checksum");
+			const equili::Sequencer sequencer{folder};
+		}, "a sequencer on a damaged journal", "is damaged, byte 8: a record fails its checksum");
 		Check(FileBytes(path) == damaged, "a damaged journal is left exactly as it was, for a person to look at");
 
 		std::filesystem::remove(path);
@@ -963,12 +965,12 @@ namespace
 		equili::Bytes gap{FileBytes(path)};
 		gap.resize(gap.size() + 5); // and a torn tail, which a writer would cut off
 		WriteFile(path, gap);
-		ExpectFatal([path]
+		ExpectFatal([folder]
 		{
-			const equili::Sequencer sequencer{path};
+			const equili::Sequencer sequencer{folder};
 		}, "a sequencer replaying a journal with a seq missing", "commands must arrive in seq order");
 		Check(FileBytes(path) == gap, "a replay that stops leaves the journal untouched: the writer only opens it after the replay has worked");
-		std::filesystem::remove(path);
+		std::filesystem::remove_all(folder);
 	}
 
 	static_assert(!std::is_copy_constructible_v<equili::OrderBook>, "a book can't be copied member by member: its index points into its own lists");
@@ -1165,6 +1167,114 @@ namespace
 		Check(!hugeDecodes && took < std::chrono::seconds{1}, "a count of four billion with nothing behind it fails at once, instead of reading four billion nothings");
 	}
 
+	void TestSnapshotFiles()
+	{
+		const bool named{equili::SnapshotFile("data", 42) == std::filesystem::path{"data/snapshot-00000000000000000042.eqs"} && equili::JournalFile("data", 0) == std::filesystem::path{"data/journal-00000000000000000000.eqj"}};
+		Check(named, "files are named by seq with 20 digits, so they sort by name the way they sort by seq");
+
+		const std::filesystem::path folder{std::filesystem::temp_directory_path() / ("equili_snapshots_" + std::to_string(getpid()))};
+		std::filesystem::remove_all(folder);
+		std::filesystem::create_directories(folder);
+		const std::filesystem::path file{folder / "file"};
+		equili::WriteFileAtomically(file, equili::Bytes{1, 2, 3});
+		equili::WriteFileAtomically(file, equili::Bytes{4, 5});
+		Check(FileBytes(file) == equili::Bytes{4, 5} && !std::filesystem::exists(folder / "file.tmp"), "writing a file atomically replaces it whole, and leaves no temporary file behind");
+		std::filesystem::remove(file);
+
+		std::vector<equili::Event> afterSnapshot{};
+		equili::EngineState expected{};
+		{
+			equili::Sequencer sequencer{folder};
+			sequencer.Submit(StandardInit(), 1'000);
+			sequencer.Submit(equili::AddAsset{.assetId = 1, .symbol = "ETH", .decimals = 18}, 2'000);
+			sequencer.Submit(equili::AddAsset{.assetId = 2, .symbol = "USDC", .decimals = 6}, 3'000);
+			sequencer.Submit(equili::AddMarket{.market = ethUsdc}, 4'000);
+			sequencer.Submit(equili::SetMarketStatus{.marketId = 1, .status = equili::MarketStatus::Open}, 5'000);
+			sequencer.Submit(equili::Deposit{.chainEventId = 1, .account = AddressOf(1), .asset = 2, .amount = equili::Pow10(10)}, 6'000);
+			sequencer.Submit(EthOrder(1, equili::Side::Buy, equili::TimeInForce::Gtc, 300'000, 10'000, 86'400'000, 1), 7'000);
+			sequencer.TakeSnapshot();
+			const bool files{std::filesystem::exists(equili::SnapshotFile(folder, 7)) && equili::ReadJournal(equili::JournalFile(folder, 7)).commands.empty() && equili::ReadJournal(equili::JournalFile(folder, 0)).commands.size() == 7};
+			Check(files, "a snapshot at seq 7 gets its own file and a new, empty journal after it, and the old journal keeps commands 1 to 7");
+			afterSnapshot = sequencer.Submit(equili::CancelAll{.account = AddressOf(1), .marketId = 1}, 8'000);
+			Check(equili::ReadJournal(equili::JournalFile(folder, 7)).commands.size() == 1, "the next command goes in the new journal");
+			expected = sequencer.Engine().State();
+		}
+		{
+			equili::Sequencer restarted{folder};
+			Check(restarted.LastSeq() == 8 && restarted.TakeReplayed() == afterSnapshot && restarted.Engine().State() == expected, "a restart starts from the snapshot and replays only the journal after it");
+		}
+		for (const char* stray : {"snapshot-7.eqs", "snapshot-000000000000000000099.eqs", "snapshot-9999999999999999999x.eqs", "snapshot-99999999999999999999.eqs", "journal-8.eqj"}) WriteFile(folder / stray, equili::Bytes{1, 2, 3});
+		{
+			equili::Sequencer restarted{folder};
+			Check(restarted.LastSeq() == 8 && restarted.Engine().State() == expected, "files that only look like snapshots or journals are left alone: too short, too long, not all digits, or more than a uint64 holds");
+		}
+		for (const char* stray : {"snapshot-7.eqs", "snapshot-000000000000000000099.eqs", "snapshot-9999999999999999999x.eqs", "snapshot-99999999999999999999.eqs", "journal-8.eqj"}) std::filesystem::remove(folder / stray);
+
+		std::filesystem::path unfinished{equili::SnapshotFile(folder, 8)};
+		unfinished += ".tmp";
+		WriteFile(unfinished, equili::Bytes{1, 2, 3}); // a crash in the middle of writing a snapshot leaves only its temporary file
+		{
+			equili::Sequencer restarted{folder};
+			Check(restarted.LastSeq() == 8 && restarted.Engine().State() == expected, "a half-written snapshot's temporary file is ignored");
+			restarted.TakeSnapshot();
+		}
+		Check(std::filesystem::exists(equili::SnapshotFile(folder, 8)) && !std::filesystem::exists(unfinished), "and the next snapshot at that seq writes over it");
+
+		std::filesystem::remove(equili::JournalFile(folder, 8)); // a crash after the snapshot was renamed into place, before its journal was made
+		{
+			equili::Sequencer restarted{folder};
+			Check(restarted.LastSeq() == 8 && restarted.Engine().State() == expected && std::filesystem::exists(equili::JournalFile(folder, 8)), "a snapshot with no journal after it starts one");
+		}
+
+		equili::Bytes damaged{FileBytes(equili::SnapshotFile(folder, 8))};
+		damaged[100] ^= 0x01;
+		WriteFile(equili::SnapshotFile(folder, 8), damaged);
+		ExpectFatal([folder]
+		{
+			const equili::Sequencer sequencer{folder};
+		}, "a sequencer whose newest snapshot is damaged", "is damaged: move it out of the folder to start from the one before");
+		std::filesystem::rename(equili::SnapshotFile(folder, 8), folder / "damaged.eqs.bad"); // what a person would do
+		{
+			equili::Sequencer restarted{folder};
+			Check(restarted.LastSeq() == 8 && restarted.Engine().State() == expected, "with it moved away, the sequencer starts from the snapshot before and replays both journals after it, in order");
+		}
+
+		std::filesystem::copy_file(equili::SnapshotFile(folder, 7), equili::SnapshotFile(folder, 9));
+		ExpectFatal([folder]
+		{
+			const equili::Sequencer sequencer{folder};
+		}, "a snapshot whose name doesn't match its seq", "is damaged: move it out of the folder");
+		std::filesystem::remove(equili::SnapshotFile(folder, 9));
+
+		std::filesystem::remove(equili::SnapshotFile(folder, 7)); // no snapshots left
+		{
+			equili::Sequencer restarted{folder};
+			Check(restarted.LastSeq() == 8 && restarted.Engine().State() == expected, "with no snapshot at all, every journal replays, from the first one on");
+		}
+		const std::filesystem::path first{equili::JournalFile(folder, 0)};
+		std::filesystem::resize_file(first, std::filesystem::file_size(first) - 3);
+		const equili::Bytes cut{FileBytes(first)};
+		ExpectFatal([folder]
+		{
+			const equili::Sequencer sequencer{folder};
+		}, "an older journal cut short", "is damaged, byte");
+		Check(FileBytes(first) == cut, "only the newest journal can be cut short by a crash: an older one cut short is damage, and is left as it is");
+		std::filesystem::remove_all(folder);
+
+		{
+			equili::Sequencer sequencer{folder};
+			sequencer.Submit(StandardInit(), 5'000);
+			sequencer.TakeSnapshot();
+		}
+		{
+			equili::Sequencer restarted{folder};
+			restarted.Submit(equili::TimeAdvance{}, 1'000); // the clock is behind the snapshot's time
+		}
+		const std::vector<equili::Command> next{equili::ReadJournal(equili::JournalFile(folder, 1)).commands};
+		Check(next.size() == 1 && next[0].seq == 2 && next[0].timestamp == 5'000, "a restart from a snapshot carries on from its seq and its time, so a clock that's behind can't take the engine back");
+		std::filesystem::remove_all(folder);
+	}
+
 	void TestFatal()
 	{
 		ExpectFatal([]
@@ -1272,6 +1382,7 @@ int main()
 	TestSequencer();
 	TestEngineState();
 	TestSnapshot();
+	TestSnapshotFiles();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";

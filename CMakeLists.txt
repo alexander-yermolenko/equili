@@ -22,6 +22,7 @@ endif()
 add_library(equili_engine STATIC
 	engine/codec.cpp
 	engine/events.cpp
+	engine/files.cpp
 	engine/journal.cpp
 	engine/ledger.cpp
 	engine/matching_engine.cpp

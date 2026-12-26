@@ -2,14 +2,13 @@
 #include "codec.hpp"
 #include "commands.hpp"
 #include "fatal.hpp"
+#include "files.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <optional>
 #include <span>
 #include <string>
@@ -50,13 +49,6 @@ namespace equili
 			journal.problem = "byte " + std::to_string(journal.validBytes) + ": " + what;
 			return journal;
 		}
-
-		void SyncFolder(const std::filesystem::path& folder)
-		{
-			const int handle{::open(folder.empty() ? "." : folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
-			if (handle < 0 || ::fsync(handle) != 0) Fatal("can't sync the journal's folder");
-			::close(handle);
-		}
 	}
 
 	JournalWriter::JournalWriter(const std::filesystem::path& path, const JournalContents& journal)
@@ -84,14 +76,7 @@ namespace equili
 
 	void JournalWriter::Sync()
 	{
-		std::span<const std::uint8_t> rest{pending};
-		while (!rest.empty())
-		{
-			const ssize_t written{::write(file, rest.data(), rest.size())};
-			if (written < 0 && errno == EINTR) continue;
-			if (written <= 0) Fatal("can't write the journal");
-			rest = rest.subspan(static_cast<std::size_t>(written));
-		}
+		WriteAll(file, pending);
 		pending.clear();
 		if (::fsync(file) != 0) Fatal("can't sync the journal");
 	}
@@ -147,10 +132,6 @@ namespace equili
 	JournalContents ReadJournal(const std::filesystem::path& path)
 	{
 		if (!std::filesystem::exists(path)) return {};
-		std::ifstream file{path, std::ios::binary};
-		Bytes bytes(std::filesystem::file_size(path));
-		file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-		if (!file) Fatal("can't read the journal");
-		return ParseJournal(bytes);
+		return ParseJournal(ReadFile(path));
 	}
 }

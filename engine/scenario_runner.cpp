@@ -262,6 +262,7 @@ namespace
 
 		std::optional<equili::MatchingEngine> engine{};
 		std::optional<equili::JournalWriter> journal{}; // every command goes in here before the engine applies it
+		std::filesystem::path journalFolder{}; // a sequencer's folder, holding the journal and, at the end, a snapshot
 		std::filesystem::path journalPath{};
 		std::vector<equili::Command> sent{}; // what the journal must give back
 		std::vector<equili::Event> history{}; // every event the engine produced, which a replay must produce again
@@ -297,7 +298,7 @@ namespace
 	{
 		journal.reset(); // syncs and closes the file before it's removed
 		std::error_code ignored{};
-		std::filesystem::remove(journalPath, ignored);
+		std::filesystem::remove_all(journalFolder, ignored);
 	}
 
 	void ScenarioRunner::Run(const std::string& path)
@@ -350,8 +351,10 @@ namespace
 			fee.fill(0xFF); // FEE is 0xFF...FF (spec 15.1)
 			accountLabels[fee] = "FEE";
 			journal.reset();
-			journalPath = std::filesystem::temp_directory_path() / ("equili_scenario_" + std::to_string(::getpid()) + ".eqj");
-			std::filesystem::remove(journalPath);
+			journalFolder = std::filesystem::temp_directory_path() / ("equili_scenario_" + std::to_string(::getpid()));
+			std::filesystem::remove_all(journalFolder);
+			std::filesystem::create_directories(journalFolder);
+			journalPath = equili::JournalFile(journalFolder, 0); // the first journal, where a Sequencer on this folder looks for it
 			journal.emplace(journalPath, equili::JournalContents{}); // a new engine gets a new journal
 			sent.clear();
 			history.clear();
@@ -824,27 +827,35 @@ namespace
 		if (read.commands != sent) throw std::runtime_error{"the journal gives back " + std::to_string(read.commands.size()) + " commands that aren't the " + std::to_string(sent.size()) + " that were sent"};
 	}
 
-	void ScenarioRunner::CheckReplay() // a restart: a new Sequencer replays the journal and must end up exactly where the engine is
+	void ScenarioRunner::CheckReplay() // two restarts: one replays the journal and takes a snapshot, the next starts from that snapshot, and both must end up exactly where the engine is
 	{
 		if (!journal.has_value()) return;
 		journal.reset(); // closes the file, as a crash or a shutdown would
-		equili::Sequencer restarted{journalPath};
-		if (restarted.LastSeq() != lastSeq) throw std::runtime_error{"the restarted sequencer is at seq " + std::to_string(restarted.LastSeq()) + ", not " + std::to_string(lastSeq)};
-		const std::vector<equili::Event> replayed{restarted.TakeReplayed()};
-		const auto [ours, theirs]{std::ranges::mismatch(history, replayed)};
-		if (ours != history.end() || theirs != replayed.end())
 		{
-			const auto at{static_cast<std::size_t>(ours - history.begin())};
-			const std::string expected{ours != history.end() ? "seq " + std::to_string(ours->seq) + " " + Describe(*ours) : "nothing more"};
-			const std::string actual{theirs != replayed.end() ? "seq " + std::to_string(theirs->seq) + " " + Describe(*theirs) : "nothing more"};
-			throw std::runtime_error{"the replay differs at event " + std::to_string(at + 1) + ": the engine reported " + expected + ", the replay " + actual};
+			equili::Sequencer restarted{journalFolder};
+			if (restarted.LastSeq() != lastSeq) throw std::runtime_error{"the restarted sequencer is at seq " + std::to_string(restarted.LastSeq()) + ", not " + std::to_string(lastSeq)};
+			const std::vector<equili::Event> replayed{restarted.TakeReplayed()};
+			const auto [ours, theirs]{std::ranges::mismatch(history, replayed)};
+			if (ours != history.end() || theirs != replayed.end())
+			{
+				const auto at{static_cast<std::size_t>(ours - history.begin())};
+				const std::string expected{ours != history.end() ? "seq " + std::to_string(ours->seq) + " " + Describe(*ours) : "nothing more"};
+				const std::string actual{theirs != replayed.end() ? "seq " + std::to_string(theirs->seq) + " " + Describe(*theirs) : "nothing more"};
+				throw std::runtime_error{"the replay differs at event " + std::to_string(at + 1) + ": the engine reported " + expected + ", the replay " + actual};
+			}
+			CheckSameState(restarted.Engine(), "the replay");
+			restarted.TakeSnapshot(); // a snapshot at the last seq, and a new, empty journal after it
 		}
-		CheckSameState(restarted.Engine(), "the replay");
+
+		equili::Sequencer fromSnapshot{journalFolder};
+		if (fromSnapshot.LastSeq() != lastSeq || !fromSnapshot.TakeReplayed().empty()) throw std::runtime_error{"a restart from the snapshot should be at seq " + std::to_string(lastSeq) + " with nothing to replay"};
+		if (fromSnapshot.Engine().State() != engine->State()) throw std::runtime_error{"the engine started from the snapshot file isn't in the engine's state"};
+		CheckSameState(fromSnapshot.Engine(), "the engine started from the snapshot file");
 
 		const equili::Time later{now + 31LL * 24 * 60 * 60 * 1'000}; // past every order's expiry, so whatever still rests expires
 		engine->Apply(equili::Command{.seq = lastSeq + 1, .timestamp = later, .body = equili::TimeAdvance{}});
-		if (restarted.Submit(equili::TimeAdvance{}, later) != engine->TakeEvents()) throw std::runtime_error{"after the restart, the next command gives different events"};
-		CheckSameState(restarted.Engine(), "the replay");
+		if (fromSnapshot.Submit(equili::TimeAdvance{}, later) != engine->TakeEvents()) throw std::runtime_error{"after the restart from the snapshot, the next command gives different events"};
+		CheckSameState(fromSnapshot.Engine(), "the engine started from the snapshot file");
 	}
 
 	void ScenarioRunner::CheckCopies() // every copy has had every command since its state was saved, so each must now be the engine's equal
