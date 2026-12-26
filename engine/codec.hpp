@@ -74,6 +74,10 @@ namespace equili
 		bool failed{};
 	};
 
+		Writer& operator<<(Writer&, const Init&);
+	Reader& operator>>(Reader&, Init&);
+	Writer& operator<<(Writer&, const MarketConfig&);
+	Reader& operator>>(Reader&, MarketConfig&);
 	Bytes Encode(const Command&);
 	std::optional<Command> Decode(std::span<const std::uint8_t>);
 }

@@ -25,26 +25,6 @@ namespace equili
 			return in;
 		}
 
-		Writer& operator<<(Writer& out, const MarketConfig& market)
-		{
-			return out << market.id << market.baseAsset << market.quoteAsset << market.lotSize << market.tickSize << market.minQuantity << market.maxQuantity << market.minPrice << market.maxPrice << market.takerFeeBps << market.makerFeeBps;
-		}
-
-		Reader& operator>>(Reader& in, MarketConfig& market)
-		{
-			return in >> market.id >> market.baseAsset >> market.quoteAsset >> market.lotSize >> market.tickSize >> market.minQuantity >> market.maxQuantity >> market.minPrice >> market.maxPrice >> market.takerFeeBps >> market.makerFeeBps;
-		}
-
-		Writer& operator<<(Writer& out, const Init& command)
-		{
-			return out << command.engineVersion << command.feeAccount << command.expiryMarginMs << command.maxOrderLifetimeMs << command.maxOpenOrders;
-		}
-
-		Reader& operator>>(Reader& in, Init& command)
-		{
-			return in >> command.engineVersion >> command.feeAccount >> command.expiryMarginMs >> command.maxOrderLifetimeMs >> command.maxOpenOrders;
-		}
-
 		Writer& operator<<(Writer& out, const AddAsset& command)
 		{
 			return out << command.assetId << command.symbol << command.decimals;
@@ -184,7 +164,27 @@ namespace equili
 		}
 	}
 
-		Writer& Writer::operator<<(const Address& address)
+	Writer& operator<<(Writer& out, const MarketConfig& market)
+	{
+		return out << market.id << market.baseAsset << market.quoteAsset << market.lotSize << market.tickSize << market.minQuantity << market.maxQuantity << market.minPrice << market.maxPrice << market.takerFeeBps << market.makerFeeBps;
+	}
+
+	Reader& operator>>(Reader& in, MarketConfig& market)
+	{
+		return in >> market.id >> market.baseAsset >> market.quoteAsset >> market.lotSize >> market.tickSize >> market.minQuantity >> market.maxQuantity >> market.minPrice >> market.maxPrice >> market.takerFeeBps >> market.makerFeeBps;
+	}
+
+	Writer& operator<<(Writer& out, const Init& command)
+	{
+		return out << command.engineVersion << command.feeAccount << command.expiryMarginMs << command.maxOrderLifetimeMs << command.maxOpenOrders;
+	}
+
+	Reader& operator>>(Reader& in, Init& command)
+	{
+		return in >> command.engineVersion >> command.feeAccount >> command.expiryMarginMs >> command.maxOrderLifetimeMs >> command.maxOpenOrders;
+	}
+
+	Writer& Writer::operator<<(const Address& address)
 	{
 		bytes.insert(bytes.end(), address.begin(), address.end());
 		return *this;

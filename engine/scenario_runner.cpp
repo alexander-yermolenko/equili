@@ -2,6 +2,7 @@
 #include "journal.hpp"
 #include "matching_engine.hpp"
 #include "sequencer.hpp"
+#include "snapshot.hpp"
 #include "units.hpp"
 
 #include <cstdint>
@@ -557,8 +558,11 @@ namespace
 			if (copies[i].TakeEvents() != events) throw std::runtime_error{"an engine restored from the state after command " + std::to_string(i + 1) + " gives different events for command " + std::to_string(command.seq)};
 		}
 		const equili::EngineState state{engine->State()};
-		copies.emplace_back(state);
-		if (copies.back().State() != state) throw std::runtime_error{"restoring the state after command " + std::to_string(command.seq) + " and saving it again doesn't give the same state"};
+		const equili::Bytes snapshot{equili::EncodeSnapshot(state)};
+		const std::optional<equili::EngineState> unpacked{equili::DecodeSnapshot(snapshot)};
+		if (!unpacked.has_value() || *unpacked != state) throw std::runtime_error{"the state after command " + std::to_string(command.seq) + " doesn't come back from its snapshot"};
+		copies.emplace_back(*unpacked); // every copy is restored from a snapshot's bytes
+		if (equili::EncodeSnapshot(copies.back().State()) != snapshot) throw std::runtime_error{"the engine restored from the snapshot after command " + std::to_string(command.seq) + " doesn't save that same snapshot again"};
 	}
 
 	std::vector<equili::Event> ScenarioRunner::Drain() // the only place events leave the engine, so history gets every one

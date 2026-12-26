@@ -2,9 +2,11 @@
 #include "journal.hpp"
 #include "matching_engine.hpp"
 #include "sequencer.hpp"
+#include "snapshot.hpp"
 #include "units.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -972,32 +974,21 @@ namespace
 	static_assert(!std::is_copy_constructible_v<equili::OrderBook>, "a book can't be copied member by member: its index points into its own lists");
 	static_assert(std::is_move_constructible_v<equili::MatchingEngine>, "an engine can move, so the runner can keep a vector of them; a copy goes through State()");
 
-	void TestEngineState()
+	equili::NewOrder EthOrder(const std::uint8_t account, const equili::Side side, const equili::TimeInForce timeInForce, const equili::Price price, const equili::Quantity quantity, const equili::Time expiresAt, const std::uint8_t hash)
 	{
-		ExpectFatal([]
-		{
-			const equili::MatchingEngine fresh{};
-			static_cast<void>(fresh.State());
-		}, "a state before Init", "there's no state to save before Init");
+		return equili::NewOrder{.account = AddressOf(account), .marketId = 1, .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity, .maxFeeBps = 10, .expiresAt = expiresAt, .orderHash = HashOf(hash)};
+	}
 
-		equili::MatchingEngine engine{};
-		std::uint64_t seq{};
-		const auto apply{[&](equili::MatchingEngine& target, const equili::CommandBody& body, const equili::Time at)
-		{
-			target.Apply({.seq = seq, .timestamp = at, .body = body});
-			return target.TakeEvents();
-		}};
-		const auto next{[&](const equili::CommandBody& body, const equili::Time at)
-		{
-			++seq;
-			return apply(engine, body, at);
-		}};
-		const auto order{[](const std::uint8_t account, const equili::Side side, const equili::TimeInForce timeInForce, const equili::Price price, const equili::Quantity quantity, const equili::Time expiresAt, const std::uint8_t hash)
-		{
-			return equili::NewOrder{.account = AddressOf(account), .marketId = 1, .side = side, .timeInForce = timeInForce, .price = price, .quantity = quantity, .maxFeeBps = 10, .expiresAt = expiresAt, .orderHash = HashOf(hash)};
-		}};
+	equili::MatchingEngine BusyEngine(std::uint64_t& seq) // two orders queued at one price, an account at its open-order limit, a trade made, and the hash of an order that no longer rests
+	{
 		using equili::Side;
 		using equili::TimeInForce;
+		equili::MatchingEngine engine{};
+		const auto next{[&](const equili::CommandBody& body, const equili::Time at)
+		{
+			engine.Apply({.seq = ++seq, .timestamp = at, .body = body});
+			engine.TakeEvents();
+		}};
 		equili::Init init{StandardInit()};
 		init.maxOpenOrders = 2;
 		next(init, 0);
@@ -1008,10 +999,31 @@ namespace
 		next(equili::Deposit{.chainEventId = 1, .account = AddressOf(1), .asset = 2, .amount = equili::Pow10(10)}, 0); // A: 10,000 USDC
 		next(equili::Deposit{.chainEventId = 2, .account = AddressOf(2), .asset = 2, .amount = equili::Pow10(10)}, 0); // B: 10,000 USDC
 		next(equili::Deposit{.chainEventId = 3, .account = AddressOf(3), .asset = 1, .amount = 5 * equili::Pow10(18)}, 0); // C: 5 ETH
-		next(order(1, Side::Buy, TimeInForce::Gtc, 300'000, 10'000, 3'600'000, 1), 1'000); // A buys 1 ETH at 3000.00: order 1
-		next(order(2, Side::Buy, TimeInForce::Gtc, 300'000, 10'000, 7'200'000, 2), 2'000); // B at the same price, behind A: order 2
-		next(order(1, Side::Buy, TimeInForce::Gtc, 299'000, 5'000, 3'600'000, 3), 3'000); // A's second resting order, A's limit: order 3
-		next(order(3, Side::Sell, TimeInForce::Ioc, 300'000, 2'000, 3'600'000, 4), 4'000); // C sells 0.2 into order 1; its hash stays seen though nothing rests
+		next(EthOrder(1, Side::Buy, TimeInForce::Gtc, 300'000, 10'000, 3'600'000, 1), 1'000); // A buys 1 ETH at 3000.00: order 1
+		next(EthOrder(2, Side::Buy, TimeInForce::Gtc, 300'000, 10'000, 7'200'000, 2), 2'000); // B at the same price, behind A: order 2
+		next(EthOrder(1, Side::Buy, TimeInForce::Gtc, 299'000, 5'000, 3'600'000, 3), 3'000); // A's second resting order, A's limit: order 3
+		next(EthOrder(3, Side::Sell, TimeInForce::Ioc, 300'000, 2'000, 3'600'000, 4), 4'000); // C sells 0.2 into order 1; its hash stays seen though nothing rests
+		return engine;
+	}
+
+	void TestEngineState()
+	{
+		ExpectFatal([]
+		{
+			const equili::MatchingEngine fresh{};
+			static_cast<void>(fresh.State());
+		}, "a state before Init", "there's no state to save before Init");
+
+		std::uint64_t seq{};
+		equili::MatchingEngine engine{BusyEngine(seq)};
+		const auto apply{[&](equili::MatchingEngine& target, const equili::CommandBody& body, const equili::Time at)
+		{
+			target.Apply({.seq = seq, .timestamp = at, .body = body});
+			return target.TakeEvents();
+		}};
+		const auto order{EthOrder};
+		using equili::Side;
+		using equili::TimeInForce;
 		const equili::EngineState state{engine.State()};
 
 		const std::vector<equili::Order>& saved{state.markets.at(1).orders};
@@ -1074,6 +1086,83 @@ namespace
 		{
 			const equili::MatchingEngine copy{twice};
 		}, "a state with the same order twice", "the state has an order the book can't take");
+	}
+
+	equili::Bytes Sealed(const equili::Bytes& body) // a snapshot of any body: the header, the body, and the right checksum
+	{
+		equili::Bytes bytes{equili::SnapshotHeader.begin(), equili::SnapshotHeader.end()};
+		bytes.insert(bytes.end(), body.begin(), body.end());
+		equili::Writer out{};
+		out << equili::Crc32c(bytes);
+		const equili::Bytes check{out.Take()};
+		bytes.insert(bytes.end(), check.begin(), check.end());
+		return bytes;
+	}
+
+	equili::Writer StateStart() // a snapshot body up to the assets: the Init, then the last seq, T and the four counters
+	{
+		equili::Writer out{};
+		out << StandardInit() << std::uint64_t{8} << equili::Time{0} << equili::OrderId{1} << equili::TradeId{1} << equili::WithdrawalId{1} << equili::ChainEventId{0};
+		return out;
+	}
+
+	void TestSnapshot()
+	{
+		std::uint64_t seq{};
+		const equili::EngineState state{BusyEngine(seq).State()};
+		const equili::Bytes snapshot{equili::EncodeSnapshot(state)};
+		const std::optional<equili::EngineState> decoded{equili::DecodeSnapshot(snapshot)};
+		Check(decoded.has_value() && *decoded == state, "a busy engine's state comes back from its snapshot unchanged");
+		Check(decoded.has_value() && decoded->markets.at(1).config.k == 1, "the snapshot keeps the k the engine worked out, which AddMarket doesn't carry");
+		Check(decoded.has_value() && equili::MatchingEngine{*decoded}.State() == state, "and an engine restored from it saves that same state");
+		Check(snapshot.size() == 1'005 && Fingerprint(snapshot) == 0xA629CE6F3343F32D, "the snapshot's bytes match the reference exactly: a field in another order or of another size changes the snapshot format");
+
+		const equili::Bytes body{snapshot.begin() + 8, snapshot.end() - 4};
+		Check(Sealed(body) == snapshot, "a snapshot is its header, the state, then a CRC-32C of everything before it");
+		int cutsDecoded{};
+		for (std::size_t size{}; size < snapshot.size(); ++size)
+		{
+			if (equili::DecodeSnapshot(std::span{snapshot}.first(size)).has_value()) ++cutsDecoded;
+		}
+		Check(cutsDecoded == 0, "a snapshot cut short at any byte doesn't decode");
+		int flipsDecoded{};
+		for (std::size_t at{}; at < snapshot.size(); ++at)
+		{
+			equili::Bytes flipped{snapshot};
+			flipped[at] ^= 0x01;
+			if (equili::DecodeSnapshot(flipped).has_value()) ++flipsDecoded;
+		}
+		Check(flipsDecoded == 0, "a snapshot with any one bit flipped doesn't decode: the checksum covers every byte, the header too");
+		equili::Bytes longer{snapshot};
+		longer.push_back(0);
+		Check(!equili::DecodeSnapshot(longer).has_value(), "a snapshot with a byte left over doesn't decode");
+		equili::Bytes padded{body};
+		padded.push_back(0);
+		Check(!equili::DecodeSnapshot(Sealed(padded)).has_value(), "nor does a state with a byte left over, even sealed with the right checksum");
+		equili::Bytes journalHeader{Sealed(body)};
+		std::copy(equili::JournalHeader.begin(), equili::JournalHeader.end(), journalHeader.begin());
+		equili::Bytes resealed{journalHeader.begin(), journalHeader.end() - 4};
+		equili::Writer check{};
+		check << equili::Crc32c(resealed);
+		const equili::Bytes checkBytes{check.Take()};
+		resealed.insert(resealed.end(), checkBytes.begin(), checkBytes.end());
+		Check(!equili::DecodeSnapshot(resealed).has_value(), "a journal's header isn't a snapshot's, even with a checksum that matches");
+
+		equili::Writer inOrder{StateStart()};
+		inOrder << std::uint32_t{2} << std::uint16_t{1} << std::string{"ETH"} << std::uint8_t{18} << std::uint16_t{2} << std::string{"USDC"} << std::uint8_t{6} << std::uint32_t{0} << std::uint32_t{0} << std::uint32_t{0};
+		Check(equili::DecodeSnapshot(Sealed(inOrder.Take())).has_value(), "a snapshot built by hand, with its assets in order, decodes");
+		equili::Writer outOfOrder{StateStart()};
+		outOfOrder << std::uint32_t{2} << std::uint16_t{2} << std::string{"USDC"} << std::uint8_t{6} << std::uint16_t{1} << std::string{"ETH"} << std::uint8_t{18} << std::uint32_t{0} << std::uint32_t{0} << std::uint32_t{0};
+		Check(!equili::DecodeSnapshot(Sealed(outOfOrder.Take())).has_value(), "the same assets out of order don't decode, even with the right checksum: one state has exactly one snapshot");
+		equili::Writer twice{StateStart()};
+		twice << std::uint32_t{0} << std::uint32_t{0} << std::uint32_t{0} << std::uint32_t{2} << HashOf(1) << equili::Time{5} << HashOf(1) << equili::Time{6};
+		Check(!equili::DecodeSnapshot(Sealed(twice.Take())).has_value(), "the same seen hash twice doesn't decode");
+		equili::Writer huge{StateStart()};
+		huge << std::uint32_t{0xFFFFFFFF}; // four billion assets, and nothing after
+		const auto started{std::chrono::steady_clock::now()};
+		const bool hugeDecodes{equili::DecodeSnapshot(Sealed(huge.Take())).has_value()};
+		const auto took{std::chrono::steady_clock::now() - started};
+		Check(!hugeDecodes && took < std::chrono::seconds{1}, "a count of four billion with nothing behind it fails at once, instead of reading four billion nothings");
 	}
 
 	void TestFatal()
@@ -1182,6 +1271,7 @@ int main()
 	TestEventSeq();
 	TestSequencer();
 	TestEngineState();
+	TestSnapshot();
 	TestFatal();
 
 	if (failures == 0) std::cout << "all " << checks << " checks passed\n";
