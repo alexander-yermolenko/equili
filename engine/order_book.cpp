@@ -1,7 +1,9 @@
 #include "order_book.hpp"
+#include "fatal.hpp"
 #include "types.hpp"
 
 #include <iterator>
+#include <limits>
 #include <vector>
 
 namespace equili
@@ -11,6 +13,7 @@ namespace equili
 		if (order.remaining <= 0 || index.contains(order.id)) return false;
 		Touch(order.side, order.price);
 		Level& level{SideLevels(order.side)[order.price]};
+		if (order.remaining > std::numeric_limits<Quantity>::max() - level.total) Fatal("a level's total is more than a Quantity can hold");
 		level.orders.push_back(order);
 		level.total += order.remaining;
 		index.emplace(order.id, Locator{order.side, order.price, std::prev(level.orders.end())});
@@ -62,24 +65,6 @@ namespace equili
 	{
 		const Level* level{FindLevel(side, price)};
 		return level == nullptr ? 0 : level->orders.size();
-	}
-
-	std::vector<OrderId> OrderBook::LevelOrderIds(const Side side, const Price price) const
-	{
-		std::vector<OrderId> ids{};
-		const Level* level{FindLevel(side, price)};
-		if (level != nullptr)
-		{
-			for (const Order& order : level->orders) ids.push_back(order.id);
-		}
-		return ids;
-	}
-
-	void OrderBook::Print(std::ostream& out) const
-	{
-		for (auto it{asks.rbegin()}; it != asks.rend(); ++it) out << "  ASK " << it->first << " x " << it->second.total << " (" << it->second.orders.size() << ")\n";
-		out << "  ------\n";
-		for (const auto& [price, level] : bids) out << "  BID " << price << " x " << level.total << " (" << level.orders.size() << ")\n";
 	}
 
 	const Order* OrderBook::BestOrder(const Side side) const

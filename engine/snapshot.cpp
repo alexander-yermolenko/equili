@@ -70,7 +70,7 @@ namespace equili
 			return in;
 		}
 
-				Writer& operator<<(Writer& out, const EngineState& state)
+		Writer& operator<<(Writer& out, const EngineState& state)
 		{
 			out << state.config << state.lastSeq << state.now << state.nextOrderId << state.nextTradeId << state.nextWithdrawalId << state.lastChainEventId;
 			out << static_cast<std::uint32_t>(state.assets.size());

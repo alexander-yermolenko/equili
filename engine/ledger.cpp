@@ -16,7 +16,9 @@ namespace equili
 
 	void Ledger::Credit(const Address& account, const AssetId asset, const Amount amount)
 	{
-		Touch(account, asset).available += amount;
+		Balance& balance{Touch(account, asset)};
+		if (amount > ~Amount{} - balance.available - balance.locked) Fatal("a balance is more than an Amount can hold");
+		balance.available += amount;
 	}
 
 	void Ledger::Debit(const Address& account, const AssetId asset, const Amount amount)

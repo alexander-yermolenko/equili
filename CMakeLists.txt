@@ -32,7 +32,7 @@ add_library(equili_engine STATIC
 )
 target_include_directories(equili_engine PUBLIC engine)
 
-add_executable(run_scenarios engine/scenario_runner.cpp)
+add_executable(run_scenarios tests/scenario_runner.cpp)
 target_link_libraries(run_scenarios PRIVATE equili_engine)
 
 add_executable(unit_tests tests/unit_tests.cpp)

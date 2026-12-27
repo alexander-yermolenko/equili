@@ -74,7 +74,7 @@ namespace equili
 		bool failed{};
 	};
 
-		Writer& operator<<(Writer&, const Init&);
+	Writer& operator<<(Writer&, const Init&);
 	Reader& operator>>(Reader&, Init&);
 	Writer& operator<<(Writer&, const MarketConfig&);
 	Reader& operator>>(Reader&, MarketConfig&);

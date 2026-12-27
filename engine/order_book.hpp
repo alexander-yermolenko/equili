@@ -8,7 +8,6 @@
 #include <list>
 #include <map>
 #include <optional>
-#include <ostream>
 #include <unordered_map>
 #include <vector>
 
@@ -39,8 +38,6 @@ namespace equili
 		std::optional<Price> BestAsk() const;
 		Quantity LevelQuantity(Side, Price) const;
 		std::size_t LevelOrderCount(Side, Price) const;
-		std::vector<OrderId> LevelOrderIds(Side, Price) const;
-		void Print(std::ostream&) const;
 		const Order* BestOrder(Side) const;
 		void FillBest(Side, Quantity);
 		void ForEachOrder(Side, const std::function<bool(const Order&)>&) const;

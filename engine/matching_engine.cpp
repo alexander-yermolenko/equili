@@ -16,6 +16,7 @@ namespace equili
 	namespace
 	{
 		constexpr Bps maxAllowedFeeBps{1'000};
+		constexpr Quantity maxAllowedQuantity{1'000'000'000'000};
 
 		Side Opposite(const Side side)
 		{
@@ -138,10 +139,11 @@ namespace equili
 		if (!assets.contains(config.baseAsset) || !assets.contains(config.quoteAsset)) return AdminReject(type, RejectReason::UnknownAsset);
 
 		const std::optional<Amount> k{UnitFactor(config.lotSize, config.tickSize, assets.at(config.baseAsset).decimals)};
-		const bool rangesValid{config.minQuantity >= 1 && config.minQuantity <= config.maxQuantity && config.minPrice >= 1 && config.minPrice <= config.maxPrice};
+		const bool rangesValid{config.minQuantity >= 1 && config.minQuantity <= config.maxQuantity && config.maxQuantity <= maxAllowedQuantity && config.minPrice >= 1 && config.minPrice <= config.maxPrice};
 		const bool productFits{rangesValid && static_cast<Amount>(config.maxPrice) * static_cast<Amount>(config.maxQuantity) <= Pow10(18)};
+		const bool baseFits{rangesValid && config.lotSize <= ~Amount{} / static_cast<Amount>(config.maxQuantity)};
 		const bool feesValid{config.takerFeeBps <= maxAllowedFeeBps && config.makerFeeBps <= maxAllowedFeeBps};
-		if (config.id == 0 || config.baseAsset == config.quoteAsset || !k.has_value() || !rangesValid || !productFits || !feesValid) return AdminReject(type, RejectReason::InvalidMarket);
+		if (config.id == 0 || config.baseAsset == config.quoteAsset || !k.has_value() || !rangesValid || !productFits || !baseFits || !feesValid) return AdminReject(type, RejectReason::InvalidMarket);
 
 		Market& market{markets[config.id]};
 		market.config = config;

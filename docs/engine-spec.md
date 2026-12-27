@@ -2,11 +2,11 @@
 
 | | |
 | --- | --- |
-| Spec version | 1.0-draft |
+| Spec version | 1.0 |
 | Engine version | 1 (`equili::EngineVersion`) |
-| Status | Draft; frozen at the end of Phase 0 |
+| Status | Final |
 | Owner | Alexander Yermolenko |
-| Last updated | 2026-11-15 |
+| Last updated | 2026-12-27 |
 
 This document defines what the engine core does: the commands it accepts, the events it emits and every rule in between. It is the source of truth for the reference engine, the optimized engine and the scenario tests. How the engine is built (threads, journal files, networking) belongs to the architecture plan, not here.
 
@@ -137,7 +137,7 @@ These parameters cannot change after Init in v1.
 | marketId | MarketId | Not already used |
 | baseAsset, quoteAsset | AssetId | Both listed and different |
 | lotSize, tickSize | Amount | ≥ 1; k whole and 1 ≤ k ≤ 10^12 |
-| minQuantity, maxQuantity | Quantity | 1 ≤ min ≤ max |
+| minQuantity, maxQuantity | Quantity | 1 ≤ min ≤ max ≤ 10^12; maxQuantity × lotSize ≤ 2^128 − 1 |
 | minPrice, maxPrice | Price | 1 ≤ min ≤ max; maxPrice × maxQuantity ≤ 10^18 |
 | takerFeeBps, makerFeeBps | Bps | 0–1,000 |
 

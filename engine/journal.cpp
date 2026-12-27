@@ -81,7 +81,7 @@ namespace equili
 		if (::fsync(file) != 0) Fatal("can't sync the journal");
 	}
 
-		std::uint32_t Crc32c(const std::span<const std::uint8_t> bytes)
+	std::uint32_t Crc32c(const std::span<const std::uint8_t> bytes)
 	{
 		std::uint32_t crc{0xFFFFFFFF};
 		for (const std::uint8_t byte : bytes) crc = crcTable[(crc ^ byte) & 0xFF] ^ (crc >> 8);
@@ -104,6 +104,7 @@ namespace equili
 	{
 		JournalContents journal{};
 		if (bytes.empty()) return journal;
+		if (bytes.size() <= JournalHeader.size() && OnlyZeros(bytes)) return Stop(std::move(journal), JournalStatus::TornTail, "the file header was never written");
 		const std::size_t headerPart{std::min(bytes.size(), JournalHeader.size())};
 		if (!std::ranges::equal(bytes.first(headerPart), std::span{JournalHeader}.first(headerPart))) return Stop(std::move(journal), JournalStatus::Damaged, "this isn't an Equili journal in format 1");
 		if (headerPart < JournalHeader.size()) return Stop(std::move(journal), JournalStatus::TornTail, "the file header is cut short");
@@ -117,7 +118,7 @@ namespace equili
 			std::uint32_t payloadCheck{};
 			Reader header{rest.first(RecordHeaderSize)};
 			header >> length >> lengthCheck >> payloadCheck;
-			if (Crc32c(rest.first(sizeof(length))) != lengthCheck) return Stop(std::move(journal), OnlyZeros(rest) ? JournalStatus::TornTail : JournalStatus::Damaged, "a record's length fails its checksum");
+			if (Crc32c(rest.first(sizeof(length))) != lengthCheck) return Stop(std::move(journal), OnlyZeros(rest.subspan(RecordHeaderSize)) ? JournalStatus::TornTail : JournalStatus::Damaged, "a record's length fails its checksum");
 			if (rest.size() - RecordHeaderSize < length) return Stop(std::move(journal), JournalStatus::TornTail, "a record is cut short");
 			const std::span<const std::uint8_t> payload{rest.subspan(RecordHeaderSize, length)};
 			if (Crc32c(payload) != payloadCheck) return Stop(std::move(journal), OnlyZeros(rest.subspan(RecordHeaderSize + length)) ? JournalStatus::TornTail : JournalStatus::Damaged, "a record fails its checksum");

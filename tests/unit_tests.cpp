@@ -242,6 +242,10 @@ namespace
 		add([](equili::MarketConfig& c) { c.minQuantity = 5; c.maxQuantity = 4; }, invalid, "minQuantity above maxQuantity");
 		add([](equili::MarketConfig& c) { c.minPrice = -1; }, invalid, "a negative minPrice");
 		add([](equili::MarketConfig& c) { c.maxPrice = 1'000'000'001; }, invalid, "maxPrice x maxQuantity above 10^18");
+		add([](equili::MarketConfig& c) { c.maxQuantity = 1'000'000'000'001; c.maxPrice = 1; }, invalid, "maxQuantity above 10^12: a few such orders could overflow a level's total");
+		engine.AddAsset(3, "BIG", 36);
+		engine.TakeEvents();
+		add([](equili::MarketConfig& c) { c.baseAsset = 3; c.lotSize = 100 * equili::Pow10(36); c.tickSize = 1; c.maxQuantity = 4; }, invalid, "maxQuantity x lotSize above 2^128 - 1: the lock of a sell order would wrap");
 		add([](equili::MarketConfig& c) { c.takerFeeBps = 1'001; }, invalid, "a taker fee above 1000 bps");
 		add([](equili::MarketConfig& c) { c.makerFeeBps = 1'001; }, invalid, "a maker fee above 1000 bps");
 		Check(engine.Book(1) == nullptr, "a rejected market must not exist");
@@ -251,6 +255,8 @@ namespace
 		add([](equili::MarketConfig&) {}, "AdminRejected AddMarket DuplicateMarket", "an id that is taken");
 		add([](equili::MarketConfig& c) { c.baseAsset = 9; }, "AdminRejected AddMarket DuplicateMarket", "DuplicateMarket comes before UnknownAsset");
 		add([](equili::MarketConfig& c) { c.id = 2; c.takerFeeBps = 1'000; c.makerFeeBps = 1'000; }, "MarketAdded k=1", "fees of exactly 1000 bps");
+		add([](equili::MarketConfig& c) { c.id = 3; c.maxQuantity = 1'000'000'000'000; c.maxPrice = 1'000'000; }, "MarketAdded k=1", "maxQuantity of exactly 10^12");
+		add([](equili::MarketConfig& c) { c.id = 4; c.baseAsset = 3; c.lotSize = 100 * equili::Pow10(36); c.tickSize = 1; c.maxQuantity = 3; }, "MarketAdded k=100", "the most lots of that size that fit in an Amount");
 	}
 
 	void TestMarketStatus()
@@ -765,6 +771,20 @@ namespace
 		equili::Bytes zeros{journal};
 		zeros.resize(journal.size() + 4096);
 		Check(Reads(equili::ParseJournal(zeros), JournalStatus::TornTail, commands, journal.size()), "zeros after the last record are a torn tail: some file systems leave zeros where a crash interrupted a write");
+		int wrongZeroFills{};
+		for (std::size_t size{equili::JournalHeader.size()}; size < journal.size(); ++size)
+		{
+			equili::Bytes filled{journal.begin(), journal.begin() + static_cast<std::ptrdiff_t>(size)};
+			filled.resize(size + 4096);
+			std::size_t whole{};
+			while (whole < commands.size() && std::equal(journal.begin(), journal.begin() + static_cast<std::ptrdiff_t>(ends[whole + 1]), filled.begin())) ++whole; // a record that lost only zeros is still whole
+			if (!Reads(equili::ParseJournal(filled), JournalStatus::TornTail, FirstCommands(commands, whole), ends[whole])) ++wrongZeroFills;
+		}
+		Check(wrongZeroFills == 0, "a journal cut at any byte, even inside a record's header, with zeros after the cut, is a torn tail");
+		const equili::Bytes neverWritten(equili::JournalHeader.size());
+		Check(Reads(equili::ParseJournal(neverWritten), JournalStatus::TornTail, {}, 0), "a header that's still all zeros is a torn tail too: the crash hit while the file was being created");
+		const equili::Bytes wiped(100);
+		Check(Reads(equili::ParseJournal(wiped), JournalStatus::Damaged, {}, 0), "a longer file of zeros is damage: the header is synced before any record, so something wiped it");
 		equili::Bytes garbage{journal};
 		garbage.insert(garbage.end(), 20, 0x5A);
 		Check(Reads(equili::ParseJournal(garbage), JournalStatus::Damaged, commands, journal.size()), "anything but zeros after the last record is damage");
@@ -1225,6 +1245,12 @@ namespace
 			equili::Sequencer restarted{folder};
 			Check(restarted.LastSeq() == 8 && restarted.Engine().State() == expected && std::filesystem::exists(equili::JournalFile(folder, 8)), "a snapshot with no journal after it starts one");
 		}
+		WriteFile(equili::JournalFile(folder, 8), equili::Bytes(equili::JournalHeader.size())); // a crash while that journal was being created: its header is still zeros
+		{
+			equili::Sequencer restarted{folder};
+			const equili::Bytes header{equili::JournalHeader.begin(), equili::JournalHeader.end()};
+			Check(restarted.LastSeq() == 8 && FileBytes(equili::JournalFile(folder, 8)) == header, "a journal whose header was never written gets it on the next start");
+		}
 
 		equili::Bytes damaged{FileBytes(equili::SnapshotFile(folder, 8))};
 		damaged[100] ^= 0x01;
@@ -1277,6 +1303,30 @@ namespace
 
 	void TestFatal()
 	{
+		equili::Ledger full{};
+		full.Credit(AddressOf(1), 1, ~equili::Amount{} - 5);
+		full.Credit(AddressOf(1), 1, 5);
+		Check(full.Get(AddressOf(1), 1).available == ~equili::Amount{}, "a balance can reach exactly 2^128 - 1");
+		ExpectFatal([]
+		{
+			TestEngine engine{};
+			engine.AddAsset(1, "ETH", 18);
+			engine.Deposit(1, AddressOf(1), 1, ~equili::Amount{});
+			engine.Deposit(2, AddressOf(1), 1, 1);
+		}, "a deposit that takes a balance past 2^128 - 1", "a balance is more than an Amount can hold");
+		ExpectFatal([]
+		{
+			equili::Ledger ledger{};
+			ledger.Credit(AddressOf(1), 1, ~equili::Amount{});
+			ledger.Lock(AddressOf(1), 1, ~equili::Amount{});
+			ledger.Credit(AddressOf(1), 1, 1);
+		}, "a credit that only overflows once the locked part is counted", "a balance is more than an Amount can hold");
+		ExpectFatal([]
+		{
+			equili::OrderBook book{};
+			book.Add({.id = 1, .price = 1, .quantity = std::numeric_limits<equili::Quantity>::max(), .remaining = std::numeric_limits<equili::Quantity>::max()});
+			book.Add({.id = 2, .price = 1, .quantity = 1, .remaining = 1});
+		}, "a level's total past the largest Quantity", "a level's total is more than a Quantity can hold");
 		ExpectFatal([]
 		{
 			equili::Init config{StandardInit()};
