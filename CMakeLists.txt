@@ -38,6 +38,12 @@ target_link_libraries(run_scenarios PRIVATE equili_engine)
 add_executable(unit_tests tests/unit_tests.cpp)
 target_link_libraries(unit_tests PRIVATE equili_engine)
 
+find_package(benchmark QUIET)
+if(benchmark_FOUND)
+	add_executable(engine_bench bench/engine_bench.cpp)
+	target_link_libraries(engine_bench PRIVATE equili_engine benchmark::benchmark_main)
+endif()
+
 enable_testing()
 add_test(NAME unit_tests COMMAND unit_tests)
 
