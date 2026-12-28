@@ -81,4 +81,24 @@ namespace
 		state.SetItemsProcessed(state.iterations() * 2);
 	}
 	BENCHMARK(PlaceAndCancel)->Arg(100)->Arg(10'000)->Arg(100'000);
+
+	void Trade(benchmark::State& state)
+	{
+		Exchange exchange{};
+		std::int64_t trades{};
+
+		for (auto _ : state)
+		{
+			exchange.Order(1, equili::Side::Sell, equili::TimeInForce::Gtc, 300'000, TwoMinutes);
+			const std::vector<equili::Event> events{exchange.Order(2, equili::Side::Buy, equili::TimeInForce::Ioc, 300'000, TwoMinutes)};
+			for (const equili::Event& event : events)
+			{
+				if (std::holds_alternative<equili::Trade>(event.body)) ++trades;
+			}
+		}
+
+		if (trades != state.iterations()) state.SkipWithError("some orders didn't trade");
+		state.SetItemsProcessed(state.iterations() * 2);
+	}
+	BENCHMARK(Trade);
 }
