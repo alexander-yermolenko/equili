@@ -123,7 +123,7 @@ namespace
 		for (int i{}; i < count; ++i)
 		{
 			const std::uint64_t dice{random() % 100};
-			if (dice < 40 && !waiting.empty()) // 40%: cancel a random order
+			if (dice < 40 && !waiting.empty())
 			{
 				const std::size_t which{random() % waiting.size()};
 				commands.push_back(equili::CancelOrder{.account = AddressOf(waiting[which].account), .orderId = waiting[which].id});
@@ -132,7 +132,7 @@ namespace
 				continue;
 			}
 
-			const bool takes{dice >= 90}; // 10%: an order that trades at once
+			const bool takes{dice >= 90};
 			const bool buys{random() % 2 == 0};
 			const std::uint8_t account{static_cast<std::uint8_t>(1 + random() % 100)};
 			const equili::Price away{static_cast<equili::Price>(random() % 200)};
